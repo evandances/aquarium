@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -34,6 +33,7 @@ import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.sample.aquarium.ecs.BoidSystem
 import com.pico.spatial.sample.aquarium.ecs.BubbleSystem
 import com.pico.spatial.sample.aquarium.ecs.FishStatsFollowSystem
+import com.pico.spatial.sample.aquarium.ecs.SinkSystem
 import com.pico.spatial.sample.aquarium.ecs.TailWagSystem
 import com.pico.spatial.sample.aquarium.scene.AQUARIUM_WINDOW_DP
 import com.pico.spatial.sample.aquarium.scene.AquariumScene
@@ -72,10 +72,12 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
         registerSystem<BoidSystem>()
         registerSystem<TailWagSystem>()
         registerSystem<BubbleSystem>()
+        registerSystem<SinkSystem>()
         registerSystem<FishStatsFollowSystem>()
         onDispose {
             scene.onUiStateChanged = null
             unregisterSystem<FishStatsFollowSystem>()
+            unregisterSystem<SinkSystem>()
             unregisterSystem<BubbleSystem>()
             unregisterSystem<TailWagSystem>()
             unregisterSystem<BoidSystem>()
@@ -143,11 +145,6 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
             uiState = uiState,
             modifier = Modifier.align(Alignment.TopCenter).padding(top = 24.dp),
         )
-
-        TrashTarget(
-            active = uiState.isDraggingElement,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(28.dp),
-        )
     }
 }
 
@@ -164,25 +161,6 @@ private fun AquariumHud(uiState: AquariumUiState, modifier: Modifier = Modifier)
         Text(text = "Aquarium", fontSize = 26.sp)
         Text(text = "Fish ${uiState.fishCount}", fontSize = 16.sp)
         Text(text = "Coins ${uiState.coins}", fontSize = 16.sp)
-    }
-}
-
-@Composable
-private fun TrashTarget(active: Boolean, modifier: Modifier = Modifier) {
-    Column(
-        modifier =
-            modifier
-                .size(width = 180.dp, height = 112.dp)
-                .background(
-                    if (active) Color(0xE6E84E4E) else Color(0xB3FFFFFF),
-                    RoundedCornerShape(24.dp),
-                )
-                .padding(12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text("🗑", fontSize = 30.sp)
-        Text(if (active) "Release here to delete" else "Trash", fontSize = 14.sp)
     }
 }
 

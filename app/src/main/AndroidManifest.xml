@@ -34,7 +34,7 @@
             <!-- Default size in dp (width x height x depth), widened for the 3D catalog. -->
             <meta-data
                 android:name="pico.spatial.windowcontainer.defaultsize"
-                android:value="1600x1200x1200" />
+                android:value="1600x1400x1200" />
             <!-- 2 = ContentSize: resize between the content's min and max size. -->
             <meta-data
                 android:name="pico.spatial.windowcontainer.resizetype"

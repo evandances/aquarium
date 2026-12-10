@@ -49,6 +49,41 @@ class CatalogControlComponent(val action: CatalogControlAction) : Component() {
 }
 
 /**
+ * Gives non-swimming objects a weight-dependent descent through the water. [bottomY] is the
+ * resting centre height on the sand, while [speedPerWeight] keeps the behavior scale-independent.
+ */
+class SinkComponent(
+    val bottomY: Float,
+    val weight: Float,
+    val speedPerWeight: Float,
+) : Component() {
+    override fun clone(): SinkComponent = SinkComponent(bottomY, weight, speedPerWeight)
+}
+
+class SinkSystem : System() {
+    override fun update(context: SceneUpdateContext) {
+        val seconds = context.deltaTime.coerceIn(0f, 0.05f)
+        if (seconds <= 0f) return
+
+        context.scene
+            .queryEntity(EntityQueryCondition.hasComponent(SinkComponent::class.java))
+            .forEach { entity ->
+                if (entity.components[MovableComponent::class.java]?.isDragging == true) {
+                    return@forEach
+                }
+                val sink = entity.components[SinkComponent::class.java] ?: return@forEach
+                val transform = entity.components[TransformComponent::class.java] ?: return@forEach
+                if (transform.position.y <= sink.bottomY) return@forEach
+
+                val nextY =
+                    (transform.position.y - sink.speedPerWeight * sink.weight * seconds)
+                        .coerceAtLeast(sink.bottomY)
+                transform.setPosition(Vector3(transform.position.x, nextY, transform.position.z))
+            }
+    }
+}
+
+/**
  * Keeps a sibling anchor above a fish without inheriting the fish's swimming rotation. The
  * attachment panel is parented to this anchor rather than to the fish itself.
  */

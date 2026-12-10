@@ -9,6 +9,9 @@ const val AQUARIUM_WINDOW_DP = 1200
 /** Extra horizontal room for the 3D catalog placed to the aquarium's left. */
 const val AQUARIUM_CONTAINER_WIDTH_DP = 1600
 
+/** Extra vertical room for the 3D trash target beneath the catalog. */
+const val AQUARIUM_CONTAINER_HEIGHT_DP = 1400
+
 /**
  * One fish. Everything about a fish is data, so adding a species is a one-line change in
  * [AquariumConfig.FISH] — or call `AquariumScene.addFish(spec)` with your own spec at runtime.

@@ -7,7 +7,6 @@ import com.pico.spatial.core.ecs.HoverEffectComponent
 import com.pico.spatial.core.ecs.InteractableComponent
 import com.pico.spatial.core.ecs.LookAtComponent
 import com.pico.spatial.core.ecs.ModelComponent
-import com.pico.spatial.core.ecs.OpacityControllerComponent
 import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.BlendingMode
 import com.pico.spatial.core.ecs.resource.Material
@@ -28,7 +27,9 @@ import com.pico.spatial.sample.aquarium.ecs.FishStatsFollowComponent
 import com.pico.spatial.sample.aquarium.ecs.MovableComponent
 import com.pico.spatial.sample.aquarium.ecs.PoopComponent
 import com.pico.spatial.sample.aquarium.ecs.SceneElementComponent
+import com.pico.spatial.sample.aquarium.ecs.SinkComponent
 import com.pico.spatial.sample.aquarium.ecs.TailWagComponent
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
@@ -44,7 +45,6 @@ data class AquariumUiState(
     val coins: Int = 0,
     val fishCount: Int = 0,
     val selectedFish: FishStatsUi? = null,
-    val isDraggingElement: Boolean = false,
 )
 
 /** Builds and owns all procedural aquarium entities plus their lightweight simulation state. */
@@ -115,6 +115,12 @@ class AquariumScene(private val windowSize: Float) {
     private val catalogAccentMaterial by lazy {
         pbr(Color4(0.18f, 0.70f, 0.72f, 1f), roughness = 0.38f)
     }
+    private val trashMaterial by lazy {
+        pbr(Color4(0.64f, 0.11f, 0.12f, 1f), roughness = 0.65f)
+    }
+    private val trashAccentMaterial by lazy {
+        pbr(Color4(0.96f, 0.34f, 0.24f, 1f), roughness = 0.42f)
+    }
     private val bubbleMaterial by lazy {
         pbr(
             Color4(0.85f, 0.95f, 1f, 0.22f),
@@ -148,6 +154,7 @@ class AquariumScene(private val windowSize: Float) {
         buildFish(tank)
         buildBubbles(tank)
         buildCatalog(tank)
+        buildTrash(tank)
 
         statsAnchor =
             newEntity("fish-stats-anchor").also { anchor ->
@@ -439,7 +446,11 @@ class AquariumScene(private val windowSize: Float) {
             "catalog-back",
             boxMesh,
             catalogMaterial,
-            Vector3(CATALOG_CENTER_X * windowSize, 0f, -windowSize * 0.045f),
+            Vector3(
+                CATALOG_CENTER_X * windowSize,
+                0f,
+                (CATALOG_FRONT_Z - 0.04f) * windowSize,
+            ),
             Vector3(windowSize * 0.18f, windowSize * 0.68f, windowSize * 0.025f),
         )
         listOf(-0.26f, -0.13f, 0f, 0.13f, 0.26f).forEachIndexed { index, y ->
@@ -448,7 +459,11 @@ class AquariumScene(private val windowSize: Float) {
                 "catalog-shelf-$index",
                 boxMesh,
                 catalogAccentMaterial,
-                Vector3(CATALOG_CENTER_X * windowSize, y * windowSize, 0f),
+                Vector3(
+                    CATALOG_CENTER_X * windowSize,
+                    y * windowSize,
+                    (CATALOG_FRONT_Z - 0.012f) * windowSize,
+                ),
                 Vector3(windowSize * 0.16f, windowSize * 0.006f, windowSize * 0.035f),
             )
         }
@@ -457,20 +472,32 @@ class AquariumScene(private val windowSize: Float) {
             createCatalogControl(
                 shelf,
                 CatalogControlAction.PREVIOUS,
-                Vector3(CATALOG_CENTER_X * windowSize, windowSize * 0.305f, windowSize * 0.025f),
+                Vector3(
+                    CATALOG_CENTER_X * windowSize,
+                    windowSize * 0.305f,
+                    CATALOG_FRONT_Z * windowSize,
+                ),
                 EulerAngles(0f, 0f, 0f),
             )
         catalogNextControl =
             createCatalogControl(
                 shelf,
                 CatalogControlAction.NEXT,
-                Vector3(CATALOG_CENTER_X * windowSize, -windowSize * 0.305f, windowSize * 0.025f),
+                Vector3(
+                    CATALOG_CENTER_X * windowSize,
+                    -windowSize * 0.305f,
+                    CATALOG_FRONT_Z * windowSize,
+                ),
                 EulerAngles(0f, 0f, 180f),
             )
         createCatalogControl(
             tank,
             CatalogControlAction.TOGGLE,
-            Vector3((-halfWidth / windowSize - 0.025f) * windowSize, windowSize * 0.305f, 0f),
+            Vector3(
+                (-halfWidth / windowSize - 0.025f) * windowSize,
+                windowSize * 0.305f,
+                CATALOG_FRONT_Z * windowSize,
+            ),
             EulerAngles(0f, 0f, 90f),
         )
         rebuildCatalogItems()
@@ -494,7 +521,12 @@ class AquariumScene(private val windowSize: Float) {
                         parent = shelf,
                         item = item,
                         name = "catalog-${item.id}",
-                        position = Vector3(CATALOG_CENTER_X * windowSize, y, windowSize * 0.035f),
+                        position =
+                            Vector3(
+                                CATALOG_CENTER_X * windowSize,
+                                y,
+                                CATALOG_FRONT_Z * windowSize,
+                            ),
                         opacity = 1f,
                         interactive = item.initiallyUnlocked,
                     )
@@ -503,6 +535,64 @@ class AquariumScene(private val windowSize: Float) {
         catalogPreviousControl?.enabled = catalogStartIndex > 0
         catalogNextControl?.enabled =
             catalogStartIndex + CATALOG_VISIBLE_ITEMS < AquariumCatalog.items.size
+    }
+
+    private fun buildTrash(tank: Entity) {
+        val trash = newEntity("trash")
+        trash.components[TransformComponent::class.java]!!.setPosition(
+            Vector3(
+                CATALOG_CENTER_X * windowSize,
+                TRASH_CENTER_Y * windowSize,
+                CATALOG_FRONT_Z * windowSize,
+            )
+        )
+        addMesh(
+            trash,
+            "trash-body",
+            boxMesh,
+            trashMaterial,
+            Vector3.ZERO,
+            Vector3(windowSize * 0.105f, windowSize * 0.075f, windowSize * 0.075f),
+        )
+        addMesh(
+            trash,
+            "trash-rim",
+            boxMesh,
+            trashAccentMaterial,
+            Vector3(0f, windowSize * 0.044f, 0f),
+            Vector3(windowSize * 0.12f, windowSize * 0.012f, windowSize * 0.087f),
+        )
+        listOf(-0.027f, 0f, 0.027f).forEachIndexed { index, x ->
+            addMesh(
+                trash,
+                "trash-slat-$index",
+                boxMesh,
+                trashAccentMaterial,
+                Vector3(x * windowSize, 0f, windowSize * 0.041f),
+                Vector3(windowSize * 0.009f, windowSize * 0.052f, windowSize * 0.006f),
+            )
+        }
+        addMesh(
+            trash,
+            "trash-handle",
+            boxMesh,
+            trashAccentMaterial,
+            Vector3(0f, windowSize * 0.064f, 0f),
+            Vector3(windowSize * 0.045f, windowSize * 0.012f, windowSize * 0.018f),
+        )
+        trash.components[InteractableComponent::class.java] = InteractableComponent()
+        trash.components[HoverEffectComponent::class.java] = HoverEffectComponent()
+        trash.components[CollisionComponent::class.java] =
+            CollisionComponent(
+                collisionShape =
+                    listOf(
+                        ShapeResource.createBox(
+                            Vector3(windowSize * 0.13f, windowSize * 0.12f, windowSize * 0.10f)
+                        )
+                    ),
+                physicsMaterial = physicsMaterial,
+            )
+        tank.addChild(trash)
     }
 
     private fun createCatalogControl(
@@ -542,20 +632,28 @@ class AquariumScene(private val windowSize: Float) {
     ): Entity {
         val model = newEntity(name)
         model.components[TransformComponent::class.java]!!.setPosition(position)
-        if (opacity < 1f) {
-            model.components[OpacityControllerComponent::class.java] =
-                OpacityControllerComponent(opacity)
-        }
+        val translucent = opacity < 1f
 
         val collisionShape =
             when (item.kind) {
                 CatalogItemKind.ROCK -> {
                     val radius = windowSize * 0.034f * item.scale
+                    val visualMaterial =
+                        if (translucent) {
+                            pbr(
+                                Color4(0.33f, 0.32f, 0.31f, 1f),
+                                roughness = 0.85f,
+                                blending = BlendingMode.TRANSPARENT,
+                                opacity = opacity,
+                            )
+                        } else {
+                            rockMaterial
+                        }
                     addMesh(
                         model,
                         "rock",
                         sphereMesh,
-                        rockMaterial,
+                        visualMaterial,
                         Vector3.ZERO,
                         Vector3(radius * 1.3f, radius * 0.8f, radius),
                     )
@@ -564,11 +662,22 @@ class AquariumScene(private val windowSize: Float) {
                 CatalogItemKind.PLANT -> {
                     val height = windowSize * 0.095f * item.scale
                     val radius = windowSize * 0.015f
+                    val visualMaterial =
+                        if (translucent) {
+                            pbr(
+                                Color4(0.10f, 0.52f, 0.26f, 1f),
+                                roughness = 0.7f,
+                                blending = BlendingMode.TRANSPARENT,
+                                opacity = opacity,
+                            )
+                        } else {
+                            plantMaterial
+                        }
                     addMesh(
                         model,
                         "plant",
                         coneMesh,
-                        plantMaterial,
+                        visualMaterial,
                         Vector3.ZERO,
                         Vector3(radius, height, radius),
                     )
@@ -577,11 +686,36 @@ class AquariumScene(private val windowSize: Float) {
                 CatalogItemKind.FISH -> {
                     val spec = item.fishSpec ?: AquariumConfig.FISH.first()
                     val length = windowSize * 0.083f * spec.size
+                    val blending =
+                        if (translucent) BlendingMode.TRANSPARENT else BlendingMode.OPAQUE
                     addFishGeometry(
                         fish = model,
                         length = length,
-                        bodyMaterial = pbr(spec.bodyColor, roughness = 0.42f),
-                        finMaterial = pbr(spec.finColor, roughness = 0.62f),
+                        bodyMaterial =
+                            pbr(
+                                spec.bodyColor,
+                                roughness = 0.42f,
+                                blending = blending,
+                                opacity = opacity,
+                            ),
+                        finMaterial =
+                            pbr(
+                                spec.finColor,
+                                roughness = 0.62f,
+                                blending = blending,
+                                opacity = opacity,
+                            ),
+                        eyeVisualMaterial =
+                            if (translucent) {
+                                pbr(
+                                    Color4(0.02f, 0.02f, 0.03f, 1f),
+                                    roughness = 0.15f,
+                                    blending = BlendingMode.TRANSPARENT,
+                                    opacity = opacity,
+                                )
+                            } else {
+                                eyeMaterial
+                            },
                     )
                     ShapeResource.createSphere(length * 0.72f)
                 }
@@ -692,8 +826,7 @@ class AquariumScene(private val windowSize: Float) {
 
     private fun isInsideAquarium(position: Vector3): Boolean =
         position.x in (-halfWidth + frameThickness)..(halfWidth - frameThickness) &&
-            position.y in sandTop..(halfHeight - frameThickness) &&
-            position.z in (-halfDepth + frameThickness)..(halfDepth - frameThickness)
+            position.y in sandTop..(halfHeight - frameThickness)
 
     private fun moveFreely(entity: Entity, delta: Vector3) {
         val transform = entity.components[TransformComponent::class.java] ?: return
@@ -701,7 +834,7 @@ class AquariumScene(private val windowSize: Float) {
         transform.setPosition(
             Vector3(
                 next.x.coerceIn(-windowSize * 0.66f, windowSize * 0.58f),
-                next.y.coerceIn(-windowSize * 0.46f, windowSize * 0.52f),
+                next.y.coerceIn(-windowSize * 0.50f, windowSize * 0.52f),
                 next.z.coerceIn(-windowSize * 0.45f, windowSize * 0.45f),
             )
         )
@@ -733,6 +866,12 @@ class AquariumScene(private val windowSize: Float) {
                 halfExtents,
             )
         makeMovable(rock, ShapeResource.createSphere(radius * 1.3f), bounds, catalogId)
+        rock.components[SinkComponent::class.java] =
+            SinkComponent(
+                bottomY = bounds.min.y,
+                weight = ROCK_WEIGHT * scale,
+                speedPerWeight = windowSize * SINK_SPEED_PER_WEIGHT,
+            )
         return rock
     }
 
@@ -770,6 +909,12 @@ class AquariumScene(private val windowSize: Float) {
             bounds,
             catalogId,
         )
+        plant.components[SinkComponent::class.java] =
+            SinkComponent(
+                bottomY = bounds.min.y,
+                weight = PLANT_WEIGHT * scale,
+                speedPerWeight = windowSize * SINK_SPEED_PER_WEIGHT,
+            )
         return plant
     }
 
@@ -865,6 +1010,7 @@ class AquariumScene(private val windowSize: Float) {
         length: Float,
         bodyMaterial: Material,
         finMaterial: Material,
+        eyeVisualMaterial: Material = eyeMaterial,
         tailWag: TailWagComponent? = null,
     ) {
         addMesh(
@@ -916,7 +1062,7 @@ class AquariumScene(private val windowSize: Float) {
                 fish,
                 "eye-$side",
                 sphereMesh,
-                eyeMaterial,
+                eyeVisualMaterial,
                 Vector3(length * 0.34f, length * 0.06f, side * length * 0.115f),
                 Vector3(length * 0.035f),
             )
@@ -949,6 +1095,12 @@ class AquariumScene(private val windowSize: Float) {
             CollisionComponent(
                 collisionShape = listOf(ShapeResource.createSphere(radius * 1.2f)),
                 physicsMaterial = physicsMaterial,
+            )
+        poop.components[SinkComponent::class.java] =
+            SinkComponent(
+                bottomY = sandTop + radius * 0.75f,
+                weight = POOP_WEIGHT,
+                speedPerWeight = windowSize * SINK_SPEED_PER_WEIGHT,
             )
         poopEntities += poop
     }
@@ -989,7 +1141,8 @@ class AquariumScene(private val windowSize: Float) {
 
     private fun isInsideTrash(entity: Entity): Boolean {
         val position = entity.components[TransformComponent::class.java]?.position ?: return false
-        return position.x > windowSize * 0.29f && position.y < -halfHeight - windowSize * 0.015f
+        return abs(position.x - CATALOG_CENTER_X * windowSize) <= windowSize * 0.10f &&
+            abs(position.y - TRASH_CENTER_Y * windowSize) <= windowSize * 0.085f
     }
 
     private fun deleteSceneElement(entity: Entity) {
@@ -1043,7 +1196,6 @@ class AquariumScene(private val windowSize: Float) {
                 coins = coins,
                 fishCount = fishEntities.size,
                 selectedFish = stats,
-                isDraggingElement = draggedEntity != null,
             )
         )
     }
@@ -1173,10 +1325,12 @@ class AquariumScene(private val windowSize: Float) {
         color: Color4,
         roughness: Float,
         blending: BlendingMode = BlendingMode.OPAQUE,
+        opacity: Float = 1f,
     ): PhysicallyBasedMaterial =
         PhysicallyBasedMaterial.create(blending).apply {
             setBaseColor(color)
             setRoughness(roughness)
+            setOpacity(opacity)
         }
 
     private fun speciesName(spec: FishSpec): String =
@@ -1204,7 +1358,13 @@ class AquariumScene(private val windowSize: Float) {
         const val MAX_FISH_NAME_LENGTH = 20
         const val CATALOG_VISIBLE_ITEMS = 4
         const val CATALOG_CENTER_X = -0.55f
-        const val CATALOG_DRAG_OPACITY = 0.48f
+        const val CATALOG_FRONT_Z = 0.39f
+        const val CATALOG_DRAG_OPACITY = 0.60f
+        const val TRASH_CENTER_Y = -0.43f
+        const val SINK_SPEED_PER_WEIGHT = 0.07f
+        const val ROCK_WEIGHT = 2.4f
+        const val PLANT_WEIGHT = 0.65f
+        const val POOP_WEIGHT = 1.0f
 
         val BUBBLES =
             listOf(
