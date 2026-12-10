@@ -1,0 +1,113 @@
+# Aquarium — a minimal PICO Spatial SDK app
+
+A small, extensible aquarium that lives in a **volumetric window**. A glass tank floats in space
+with a shoal of procedural fish that flock and steer around each other, wagging tails, rising
+bubbles, sand, rocks and seaweed. Tap **Add fish** to spawn any number of extra fish at runtime, or
+tap an existing fish to make it dart away from the shoal.
+
+Everything is generated in code from primitives (`MeshResource.createSphere/Box/Cone`), so there
+are no model files to download and the APK stays around 11 MB.
+
+## Requirements
+
+- PICO OS 6 device (or the PICO emulator) with developer mode enabled
+- Android Studio (Ladybug or newer) / JDK 17
+- Android SDK 35, build-tools 35.0.0
+- The Spatial SDK artifacts come from PICO's Maven repository, already configured in
+  `settings.gradle.kts` (`https://artifact.bytedance.com/repository/Volcengine`)
+
+## Build and run
+
+```bash
+# From this directory
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Or open the folder in Android Studio and press Run. The launcher activity declares the window
+itself in `app/src/main/AndroidManifest.xml`:
+
+| Key | Value | Meaning |
+| --- | --- | --- |
+| `pico.spatial.windowcontainer.style` | `2` | Volumetric (real depth) |
+| `pico.spatial.windowcontainer.defaultsize` | `1200x1200x1200` | dp cube |
+| `pico.spatial.windowcontainer.worldscaletype` | `2` | Fixed real-world scale |
+| `pico.spatial.windowcontainer.materialbackground` | `0` | No panel behind the tank |
+
+The content asks the platform for the physical length of that 1200 dp cube
+(`LocalPhysicalLengthConverter`) and builds the scene in metres, so proportions stay right on any
+device.
+
+## Project map
+
+```
+app/src/main/java/com/pico/spatial/sample/aquarium/
+├── Main.kt                  # DefaultWindowContainer + PicoTheme + AquariumVolume
+├── platform/                # SpatialApplication (launch) and LaunchActivity
+├── ui/AquariumVolume.kt     # SpatialView, tap gesture, 2D hint
+├── scene/AquariumConfig.kt  # fish specs, palette + tank proportions (data)
+├── scene/AquariumScene.kt   # builds tank, decor, fish, bubbles; addFish()
+└── ecs/
+    ├── Boids.kt             # BoidComponent + BoidSystem (separation/alignment/cohesion)
+    ├── TailWag.kt           # TailWagComponent + TailWagSystem
+    └── Bubbles.kt           # BubbleComponent + BubbleSystem
+```
+
+### Flocking
+
+Every fish is its own entity with a `BoidComponent` (velocity, speed/force limits, tank bounds and
+neighbour radii). `BoidSystem` runs each frame and adds four steering forces:
+
+- **Separation** — push away from close neighbours, strongest at zero distance.
+- **Alignment** — turn towards the average heading of nearby fish.
+- **Cohesion** — drift towards the centre of the local group.
+- **Bounds + wander** — soft repulsion from the glass and sand, plus a slow drift so lone fish still
+  explore.
+
+Each force is clamped to a maximum steering force, then the velocity is limited to the fish's cruise
+speed (or a temporary higher cap after a tap). Orientation comes from the velocity: yaw faces the
+heading, pitch follows vertical movement, and roll banks into turns.
+
+Neighbour search is O(n²), which is fine for tens of fish. For hundreds, swap the inner loop for a
+spatial hash grid.
+
+### Extending it
+
+- **Add fish at runtime**: the **Add fish** button calls `scene.addRandomFish()`, which picks a random
+  palette colour, size and speed. For full control, call `scene.addFish(FishSpec(...))` with any
+  colours you like — there is no fixed population.
+- **Change the starting shoal**: append a `FishSpec` to `AquariumConfig.FISH`, or edit the colour
+  palette in `AquariumConfig.PALETTE`.
+- **Tune the flock**: the steering weights, acceleration cap and boost duration are constants at the
+  bottom of `ecs/Boids.kt`; neighbour and separation radii are set per fish in `spawnFish`.
+- **Add behaviour**: create a `Component` (override `clone()`) and a `System`, then register the
+  system in `AquariumVolume` with `registerSystem<MySystem>()`. Systems query entities with
+  `EntityQueryCondition.hasComponent(...)` and run every frame with `context.deltaTime`.
+- **Change the environment**: tank ratios live in `AquariumConfig`; rocks, plants and bubbles are
+  small lists inside `AquariumScene`.
+- **Replace primitives with models**: swap `MeshResource` construction for
+  `MeshResource.createWithMeshModel(...)` or an asset bundle, keeping the entity hierarchy.
+
+## Uploading to VibeLab
+
+1. **Push the project to GitHub.** VibeLab builds from a repository, not from an uploaded APK.
+   Public repos work directly; private repos need a Deploy Key added in Creator Center.
+   Do **not** commit `local.properties` (already in `.gitignore`).
+2. **Note the full commit SHA** of the revision you want reviewed (40 characters, not the short
+   hash). VibeLab packages that exact commit.
+3. **Open Creator Center → VibeLab** at https://developer-global.picoxr.com/vibelab/ and sign in.
+   Use a non-US region account: ROW packaging is supported, US packaging is not finished yet.
+4. **Create the work** and choose tech stack **Android Spatial**. Paste the GitHub repository URL
+   and the full commit ID.
+5. **Fill the listing**:
+   - Work name ≤ 50 characters, short description ≤ 80, full description ≤ 1000 (Markdown,
+     H1–H3 only)
+   - Poster 2560×1440 JPG/PNG ≤ 5 MB; icon 1024×1024 ≤ 4 MB (a ready-made icon is in
+     `store/icon-1024.png`)
+   - 1–7 screenshots at 2560×1440; up to 3 videos (1080p/1440p MP4 ≤ 500 MB each)
+   - Required feature tags, plus the AI IDE and model fields
+6. **Submit.** VibeLab builds and verifies the package automatically, then the work goes to manual
+   review. To ship a new version, update the commit ID (or repo URL) and resubmit.
+
+Build and device testing still need a headset or the PICO emulator (`pico-cli setup`), but none of
+that is required at upload time — the repository must simply build.
