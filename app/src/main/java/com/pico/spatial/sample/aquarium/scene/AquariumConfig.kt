@@ -12,6 +12,14 @@ const val AQUARIUM_CONTAINER_WIDTH_DP = 1600
 /** Extra vertical room for the 3D trash target beneath the catalog. */
 const val AQUARIUM_CONTAINER_HEIGHT_DP = 1400
 
+/** Resize range keeps the tank, shelf, and trash comfortably inside the volumetric window. */
+const val AQUARIUM_CONTAINER_MIN_WIDTH_DP = 1400
+const val AQUARIUM_CONTAINER_MIN_HEIGHT_DP = 1200
+const val AQUARIUM_CONTAINER_MIN_DEPTH_DP = 1000
+const val AQUARIUM_CONTAINER_MAX_WIDTH_DP = 2200
+const val AQUARIUM_CONTAINER_MAX_HEIGHT_DP = 2000
+const val AQUARIUM_CONTAINER_MAX_DEPTH_DP = 1800
+
 /**
  * One fish. Everything about a fish is data, so adding a species is a one-line change in
  * [AquariumConfig.FISH] — or call `AquariumScene.addFish(spec)` with your own spec at runtime.

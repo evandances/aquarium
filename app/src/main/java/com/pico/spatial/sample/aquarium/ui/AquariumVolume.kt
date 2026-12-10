@@ -20,11 +20,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -64,6 +66,7 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
     }
     val scene = remember(windowSizeMeters) { AquariumScene(windowSizeMeters) }
     val draggableTargets = remember(scene) { TargetEntity.any(scene::isDraggable) }
+    val tappableTargets = remember(scene) { TargetEntity.any(scene::isTappable) }
 
     var uiState by remember { mutableStateOf(AquariumUiState()) }
 
@@ -96,8 +99,8 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
         SpatialView(
             modifier =
                 Modifier.fillMaxSize()
-                    .pointerInput(scene) {
-                        detectSpatialTapGesture(context, TargetEntity.any()) { tap ->
+                    .pointerInput(scene, tappableTargets) {
+                        detectSpatialTapGesture(context, tappableTargets) { tap ->
                             scene.onTapped(tap.targetEntity)
                         }
                     }
@@ -135,6 +138,8 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
                             fish = fish,
                             onRename = scene::renameSelectedFish,
                             onFeed = scene::feedSelectedFish,
+                            onEditingChanged = scene::setFishStatsEditing,
+                            onClose = scene::closeFishStats,
                         )
                     }
                 }
@@ -169,25 +174,45 @@ private fun FishStatsPanel(
     fish: FishStatsUi,
     onRename: (String) -> Unit,
     onFeed: () -> Unit,
+    onEditingChanged: (Boolean) -> Unit,
+    onClose: () -> Unit,
 ) {
+    val focusManager = LocalFocusManager.current
+    DisposableEffect(fish.instanceId) {
+        onDispose { onEditingChanged(false) }
+    }
     Column(
         modifier = Modifier.width(190.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        BasicTextField(
-            value = fish.name,
-            onValueChange = onRename,
-            modifier = Modifier.width(180.dp),
-            singleLine = true,
-            textStyle =
-                TextStyle(
-                    color = Color.White,
-                    fontSize = 18.sp,
-                    textAlign = TextAlign.Center,
-                ),
-            cursorBrush = SolidColor(Color.White),
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicTextField(
+                value = fish.name,
+                onValueChange = onRename,
+                modifier =
+                    Modifier.width(156.dp).onFocusChanged { focusState ->
+                        onEditingChanged(focusState.isFocused)
+                    },
+                singleLine = true,
+                textStyle =
+                    TextStyle(
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        textAlign = TextAlign.Center,
+                    ),
+                cursorBrush = SolidColor(Color.White),
+            )
+            Text(
+                text = "×",
+                fontSize = 20.sp,
+                modifier =
+                    Modifier.clickable {
+                        focusManager.clearFocus()
+                        onClose()
+                    },
+            )
+        }
         LinearProgressIndicator(
             progress = { 1f - fish.hungerPercent / 100f },
             modifier =

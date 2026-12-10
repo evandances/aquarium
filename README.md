@@ -3,13 +3,15 @@
 A small, extensible aquarium that lives in a **volumetric window**. A glass tank floats in space
 with a shoal of procedural fish that flock and steer around each other, wagging tails, rising
 bubbles, sand, rocks and seaweed. A collapsible 3D shelf in front of the tank's left side shows four
-real model previews at a time; page through it and drag a visible translucent copy into the tank to
-add an item. A 3D trash bin sits beneath the shelf. Gaze at any element to highlight it, move
-existing elements directly, or drag one onto the bin to delete it.
+real model previews at a time; swipe vertically through it and drag a visible translucent copy into
+the tank to add an item. A 3D trash bin sits beneath the shelf and lifts its lid as a dragged object
+approaches. Gaze at any element to highlight it, move existing elements directly, pop bubbles, or
+drag an object onto the bin to delete it.
 
 Fish have names, hunger, and digestion state. Gaze and tap a fish to show its name and food bar
 above it. This clear overlay follows the fish's position while remaining upright; edit the name or
-tap the bar to feed it. The panel closes when tapped again or after eight seconds. Fed fish produce
+tap the bar to feed it. The panel stays open while its name field is focused, and otherwise closes
+from its × control, when the fish is tapped again, or after eight seconds. Fed fish produce
 collectible poop; tap the poop to remove it and earn a coin.
 
 Everything is generated in code from primitives (`MeshResource.createSphere/Box/Cone`), so there
@@ -38,11 +40,13 @@ itself in `app/src/main/AndroidManifest.xml`:
 | --- | --- | --- |
 | `pico.spatial.windowcontainer.style` | `2` | Volumetric (real depth) |
 | `pico.spatial.windowcontainer.defaultsize` | `1600x1400x1200` | room for the 3D shelf and trash |
+| `pico.spatial.windowcontainer.resizetype` | `2` | user-resizable within content bounds |
 | `pico.spatial.windowcontainer.worldscaletype` | `2` | Fixed real-world scale |
 | `pico.spatial.windowcontainer.materialbackground` | `0` | No panel behind the tank |
 
-The aquarium still uses 1200 dp as its physical reference edge; the extra 400 dp of width and 200
-dp of height hold the shelf and trash without shrinking or obscuring the tank.
+The aquarium still uses 1200 dp as its physical reference edge; the default extra width and height
+hold the shelf and trash without shrinking or obscuring the tank. Content bounds allow the volume
+to resize from `1400x1200x1000` through `2200x2000x1800` dp.
 
 ## Project map
 
@@ -50,7 +54,7 @@ dp of height hold the shelf and trash without shrinking or obscuring the tank.
 app/src/main/java/com/pico/spatial/sample/aquarium/
 ├── Main.kt                  # DefaultWindowContainer + PicoTheme + AquariumVolume
 ├── platform/                # SpatialApplication (launch) and LaunchActivity
-├── ui/AquariumVolume.kt     # SpatialView, trash HUD and clear fish food/name overlay
+├── ui/AquariumVolume.kt     # SpatialView gestures and clear fish food/name overlay
 ├── scene/AquariumConfig.kt  # fish specs, palette + tank proportions (data)
 ├── scene/AquariumCatalog.kt # store-ready item IDs, prices, unlock state and spawn specs
 ├── scene/AquariumScene.kt   # scene ownership, spawning, deletion and fish-life simulation
@@ -82,16 +86,19 @@ spatial hash grid.
 
 ### Catalog and fish care
 
-- Use the small 3D arrows to page or collapse the shelf. Four model previews are visible at once;
-  drag one into the aquarium to move a translucent copy in front of the glass, then release to
-  spawn the opaque item.
+- Swipe vertically on the shelf or one of its previews to page through inventory. Four models are
+  visible at once; an outward drag instead moves a translucent, foreground-sorted copy into the
+  aquarium, where releasing it spawns the opaque item. The small side control collapses the shelf.
 - Drag an existing fish, rock, or plant onto the 3D trash bin beneath the shelf, then release to
-  delete it. Releasing elsewhere outside the tank returns it to valid tank bounds.
-- Rocks, plants, and poop descend to the sand whenever they are above it. Heavier rocks sink faster
-  than plants, while poop uses a middle weight.
+  delete it. The lid opens as the object approaches. Releasing elsewhere outside the tank returns
+  it to valid tank bounds.
+- Rocks and plants preserve release momentum while descending, lose speed to weight-dependent
+  water and sand friction, and rebound from the side glass when moving quickly enough. Heavier
+  rocks sink faster than plants, while poop uses a middle weight.
 - Tap a fish to show its upright name and food bar. Edit the name or tap the bar to feed it; hunger
   rises over time and feeding schedules another poop.
 - Tap highlighted poop to collect one coin. Coins are shown in the top status panel.
+- Tap a highlighted bubble to pop it.
 
 `AquariumCatalog` already gives every item a stable catalog ID, future coin price, unlock flag, and
 spawn specification. `SceneElementComponent` gives every spawned element a stable runtime instance

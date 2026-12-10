@@ -14,3 +14,8 @@ class MovableComponent(
     override fun clone(): MovableComponent =
         MovableComponent(boundsMin, boundsMax).also { it.isDragging = isDragging }
 }
+
+/** Marks the catalog backdrop as the surface used to swipe through inventory items. */
+class CatalogSwipeComponent : Component() {
+    override fun clone(): CatalogSwipeComponent = CatalogSwipeComponent()
+}

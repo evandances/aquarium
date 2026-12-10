@@ -38,12 +38,10 @@ class CatalogPreviewComponent(val catalogId: String) : Component() {
 }
 
 enum class CatalogControlAction {
-    PREVIOUS,
-    NEXT,
     TOGGLE,
 }
 
-/** Marks the small 3D controls used to page and collapse the catalog shelf. */
+/** Marks the small 3D control used to collapse the catalog shelf. */
 class CatalogControlComponent(val action: CatalogControlAction) : Component() {
     override fun clone(): CatalogControlComponent = CatalogControlComponent(action)
 }
@@ -57,7 +55,11 @@ class SinkComponent(
     val weight: Float,
     val speedPerWeight: Float,
 ) : Component() {
-    override fun clone(): SinkComponent = SinkComponent(bottomY, weight, speedPerWeight)
+    /** Release momentum, continuously damped by water or sand friction. */
+    var velocity: Vector3 = Vector3.ZERO
+
+    override fun clone(): SinkComponent =
+        SinkComponent(bottomY, weight, speedPerWeight).also { it.velocity = velocity }
 }
 
 class SinkSystem : System() {
@@ -73,13 +75,82 @@ class SinkSystem : System() {
                 }
                 val sink = entity.components[SinkComponent::class.java] ?: return@forEach
                 val transform = entity.components[TransformComponent::class.java] ?: return@forEach
-                if (transform.position.y <= sink.bottomY) return@forEach
+                val movable = entity.components[MovableComponent::class.java]
+                val position = transform.position
+                val isResting = position.y <= sink.bottomY + RESTING_EPSILON
+                val waterDrag =
+                    (1f - (WATER_DRAG_PER_SECOND / kotlin.math.sqrt(sink.weight.coerceAtLeast(0.25f))) * seconds)
+                        .coerceIn(0f, 1f)
 
-                val nextY =
-                    (transform.position.y - sink.speedPerWeight * sink.weight * seconds)
-                        .coerceAtLeast(sink.bottomY)
-                transform.setPosition(Vector3(transform.position.x, nextY, transform.position.z))
+                var velocity = sink.velocity
+                var velocityX = velocity.x * waterDrag
+                var velocityY = velocity.y * waterDrag
+                var velocityZ = velocity.z * waterDrag
+
+                if (isResting) {
+                    val sandDrag =
+                        (1f - (SAND_FRICTION_BASE + sink.weight * SAND_FRICTION_PER_WEIGHT) * seconds)
+                            .coerceIn(0f, 1f)
+                    velocityX *= sandDrag
+                    velocityY = 0f
+                    velocityZ *= sandDrag
+                } else {
+                    val sinkAcceleration = sink.speedPerWeight * sink.weight * SINK_ACCELERATION_MULTIPLIER
+                    val terminalSpeed = sink.speedPerWeight * sink.weight * TERMINAL_SPEED_MULTIPLIER
+                    velocityY = (velocityY - sinkAcceleration * seconds).coerceAtLeast(-terminalSpeed)
+                }
+
+                var nextX = position.x + velocityX * seconds
+                var nextY = position.y + velocityY * seconds
+                var nextZ = position.z + velocityZ * seconds
+
+                if (nextY <= sink.bottomY) {
+                    nextY = sink.bottomY
+                    velocityY = 0f
+                }
+
+                if (movable != null) {
+                    val minimumBounceSpeed = sink.speedPerWeight * MINIMUM_BOUNCE_SPEED_MULTIPLIER
+                    val restitution =
+                        (BOUNCE_RESTITUTION_BASE + sink.weight * BOUNCE_RESTITUTION_PER_WEIGHT)
+                            .coerceIn(BOUNCE_RESTITUTION_MIN, BOUNCE_RESTITUTION_MAX)
+                    if (nextX < movable.boundsMin.x) {
+                        nextX = movable.boundsMin.x
+                        velocityX = if (velocityX < -minimumBounceSpeed) -velocityX * restitution else 0f
+                    } else if (nextX > movable.boundsMax.x) {
+                        nextX = movable.boundsMax.x
+                        velocityX = if (velocityX > minimumBounceSpeed) -velocityX * restitution else 0f
+                    }
+                    if (nextZ < movable.boundsMin.z) {
+                        nextZ = movable.boundsMin.z
+                        velocityZ = if (velocityZ < -minimumBounceSpeed) -velocityZ * restitution else 0f
+                    } else if (nextZ > movable.boundsMax.z) {
+                        nextZ = movable.boundsMax.z
+                        velocityZ = if (velocityZ > minimumBounceSpeed) -velocityZ * restitution else 0f
+                    }
+                }
+
+                if (kotlin.math.abs(velocityX) < STOP_SPEED) velocityX = 0f
+                if (kotlin.math.abs(velocityZ) < STOP_SPEED) velocityZ = 0f
+                velocity = Vector3(velocityX, velocityY, velocityZ)
+                sink.velocity = velocity
+                transform.setPosition(Vector3(nextX, nextY, nextZ))
             }
+    }
+
+    private companion object {
+        const val RESTING_EPSILON = 0.0001f
+        const val WATER_DRAG_PER_SECOND = 1.35f
+        const val SAND_FRICTION_BASE = 1.7f
+        const val SAND_FRICTION_PER_WEIGHT = 0.55f
+        const val SINK_ACCELERATION_MULTIPLIER = 3.2f
+        const val TERMINAL_SPEED_MULTIPLIER = 1.35f
+        const val MINIMUM_BOUNCE_SPEED_MULTIPLIER = 0.65f
+        const val BOUNCE_RESTITUTION_BASE = 0.28f
+        const val BOUNCE_RESTITUTION_PER_WEIGHT = 0.08f
+        const val BOUNCE_RESTITUTION_MIN = 0.32f
+        const val BOUNCE_RESTITUTION_MAX = 0.58f
+        const val STOP_SPEED = 0.002f
     }
 }
 
