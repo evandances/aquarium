@@ -2,12 +2,13 @@
 
 A small, extensible aquarium that lives in a **volumetric window**. A glass tank floats in space
 with a shoal of procedural fish that flock and steer around each other, wagging tails, rising
-bubbles, sand, rocks and seaweed. A collapsible catalog lets you drag new rocks, plants, and fish
-into the tank. Gaze at any element to highlight it, move existing elements directly, or drag one
-out to the trash to delete it.
+bubbles, sand, rocks and seaweed. A collapsible 3D shelf to the left shows four real model previews
+at a time; page through it and drag a translucent copy into the tank to add an item. Gaze at any
+element to highlight it, move existing elements directly, or drag one out to the trash to delete it.
 
-Fish have names, hunger, and digestion state. Gaze and tap a fish to open a status panel beside it,
-rename it, or feed it. The panel closes when tapped again or after eight seconds. Fed fish produce
+Fish have names, hunger, and digestion state. Gaze and tap a fish to show its name and food bar
+above it. This clear overlay follows the fish's position while remaining upright; edit the name or
+tap the bar to feed it. The panel closes when tapped again or after eight seconds. Fed fish produce
 collectible poop; tap the poop to remove it and earn a coin.
 
 Everything is generated in code from primitives (`MeshResource.createSphere/Box/Cone`), so there
@@ -35,13 +36,12 @@ itself in `app/src/main/AndroidManifest.xml`:
 | Key | Value | Meaning |
 | --- | --- | --- |
 | `pico.spatial.windowcontainer.style` | `2` | Volumetric (real depth) |
-| `pico.spatial.windowcontainer.defaultsize` | `1200x1200x1200` | dp cube |
+| `pico.spatial.windowcontainer.defaultsize` | `1600x1200x1200` | widened for the 3D shelf |
 | `pico.spatial.windowcontainer.worldscaletype` | `2` | Fixed real-world scale |
 | `pico.spatial.windowcontainer.materialbackground` | `0` | No panel behind the tank |
 
-The content asks the platform for the physical length of that 1200 dp cube
-(`LocalPhysicalLengthConverter`) and builds the scene in metres, so proportions stay right on any
-device.
+The aquarium still uses 1200 dp as its physical reference edge; the extra 400 dp of container width
+holds the shelf without shrinking or obscuring the tank.
 
 ## Project map
 
@@ -49,7 +49,7 @@ device.
 app/src/main/java/com/pico/spatial/sample/aquarium/
 ├── Main.kt                  # DefaultWindowContainer + PicoTheme + AquariumVolume
 ├── platform/                # SpatialApplication (launch) and LaunchActivity
-├── ui/AquariumVolume.kt     # SpatialView, inventory sidebar, trash and fish stats panel
+├── ui/AquariumVolume.kt     # SpatialView, trash HUD and clear fish food/name overlay
 ├── scene/AquariumConfig.kt  # fish specs, palette + tank proportions (data)
 ├── scene/AquariumCatalog.kt # store-ready item IDs, prices, unlock state and spawn specs
 ├── scene/AquariumScene.kt   # scene ownership, spawning, deletion and fish-life simulation
@@ -81,18 +81,18 @@ spatial hash grid.
 
 ### Catalog and fish care
 
-- Expand the left sidebar, scroll through its entries, and drag an item into the aquarium to spawn
-  it at the drop point.
+- Use the small 3D arrows to page or collapse the shelf. Four model previews are visible at once;
+  drag one into the aquarium to move a translucent copy, then release to spawn the opaque item.
 - Drag an existing fish, rock, or plant below and to the right of the tank, onto the trash panel,
   then release to delete it. Releasing elsewhere outside the tank returns it to valid tank bounds.
-- Tap a fish to show its attached details panel. Edit its name or select **Feed fish**; hunger rises
-  over time and feeding schedules another poop.
+- Tap a fish to show its upright name and food bar. Edit the name or tap the bar to feed it; hunger
+  rises over time and feeding schedules another poop.
 - Tap highlighted poop to collect one coin. Coins are shown in the top status panel.
 
 `AquariumCatalog` already gives every item a stable catalog ID, future coin price, unlock flag, and
 spawn specification. `SceneElementComponent` gives every spawned element a stable runtime instance
 ID. A future store can replace `initiallyUnlocked` with persisted ownership without changing scene
-construction or the sidebar.
+construction or the 3D shelf.
 
 ### Extending it
 

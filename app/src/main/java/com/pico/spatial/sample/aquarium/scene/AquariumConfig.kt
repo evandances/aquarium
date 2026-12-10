@@ -3,8 +3,11 @@ package com.pico.spatial.sample.aquarium.scene
 import com.pico.spatial.core.math.Color4
 import kotlin.random.Random
 
-/** Design size of the volumetric window, in dp. Must match the manifest defaultsize. */
+/** Reference edge used to size the aquarium itself. */
 const val AQUARIUM_WINDOW_DP = 1200
+
+/** Extra horizontal room for the 3D catalog placed to the aquarium's left. */
+const val AQUARIUM_CONTAINER_WIDTH_DP = 1600
 
 /**
  * One fish. Everything about a fish is data, so adding a species is a one-line change in

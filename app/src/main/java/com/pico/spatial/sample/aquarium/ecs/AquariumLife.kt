@@ -1,6 +1,12 @@
 package com.pico.spatial.sample.aquarium.ecs
 
 import com.pico.spatial.core.ecs.Component
+import com.pico.spatial.core.ecs.Entity
+import com.pico.spatial.core.ecs.EntityQueryCondition
+import com.pico.spatial.core.ecs.SceneUpdateContext
+import com.pico.spatial.core.ecs.System
+import com.pico.spatial.core.ecs.TransformComponent
+import com.pico.spatial.core.math.Vector3
 
 /** Per-fish simulation state. Hunger is a percentage where 100 means very hungry. */
 class FishLifeComponent(
@@ -24,4 +30,47 @@ class SceneElementComponent(
     val catalogId: String,
 ) : Component() {
     override fun clone(): SceneElementComponent = SceneElementComponent(instanceId, catalogId)
+}
+
+/** Identifies one of the reusable 3D models displayed on the catalog shelf. */
+class CatalogPreviewComponent(val catalogId: String) : Component() {
+    override fun clone(): CatalogPreviewComponent = CatalogPreviewComponent(catalogId)
+}
+
+enum class CatalogControlAction {
+    PREVIOUS,
+    NEXT,
+    TOGGLE,
+}
+
+/** Marks the small 3D controls used to page and collapse the catalog shelf. */
+class CatalogControlComponent(val action: CatalogControlAction) : Component() {
+    override fun clone(): CatalogControlComponent = CatalogControlComponent(action)
+}
+
+/**
+ * Keeps a sibling anchor above a fish without inheriting the fish's swimming rotation. The
+ * attachment panel is parented to this anchor rather than to the fish itself.
+ */
+class FishStatsFollowComponent(
+    var target: Entity? = null,
+    var verticalOffset: Float = 0f,
+) : Component() {
+    override fun clone(): FishStatsFollowComponent = FishStatsFollowComponent(null, verticalOffset)
+}
+
+class FishStatsFollowSystem : System() {
+    override fun update(context: SceneUpdateContext) {
+        context.scene
+            .queryEntity(EntityQueryCondition.hasComponent(FishStatsFollowComponent::class.java))
+            .forEach { anchor ->
+                val follow =
+                    anchor.components[FishStatsFollowComponent::class.java] ?: return@forEach
+                val targetTransform =
+                    follow.target?.components?.get(TransformComponent::class.java) ?: return@forEach
+                anchor.components[TransformComponent::class.java]?.setPosition(
+                    targetTransform.position + Vector3(0f, follow.verticalOffset, 0f)
+                )
+            }
+    }
 }
