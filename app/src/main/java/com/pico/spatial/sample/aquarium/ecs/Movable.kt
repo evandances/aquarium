@@ -5,6 +5,7 @@ import com.pico.spatial.core.math.Vector3
 
 /** Marks an interactable scene object that can be repositioned inside the aquarium. */
 class MovableComponent(
+    /** Resting bounds used when an item is released anywhere except the trash. */
     val boundsMin: Vector3,
     val boundsMax: Vector3,
 ) : Component() {

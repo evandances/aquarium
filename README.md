@@ -2,8 +2,13 @@
 
 A small, extensible aquarium that lives in a **volumetric window**. A glass tank floats in space
 with a shoal of procedural fish that flock and steer around each other, wagging tails, rising
-bubbles, sand, rocks and seaweed. Gaze at a fish, rock, or plant to highlight it, then drag it to a
-new position. Fish pause their flocking motion and shake while they are being dragged.
+bubbles, sand, rocks and seaweed. A collapsible catalog lets you drag new rocks, plants, and fish
+into the tank. Gaze at any element to highlight it, move existing elements directly, or drag one
+out to the trash to delete it.
+
+Fish have names, hunger, and digestion state. Gaze and tap a fish to open a status panel beside it,
+rename it, or feed it. The panel closes when tapped again or after eight seconds. Fed fish produce
+collectible poop; tap the poop to remove it and earn a coin.
 
 Everything is generated in code from primitives (`MeshResource.createSphere/Box/Cone`), so there
 are no model files to download and the APK stays around 11 MB.
@@ -44,10 +49,12 @@ device.
 app/src/main/java/com/pico/spatial/sample/aquarium/
 ├── Main.kt                  # DefaultWindowContainer + PicoTheme + AquariumVolume
 ├── platform/                # SpatialApplication (launch) and LaunchActivity
-├── ui/AquariumVolume.kt     # SpatialView, drag gesture, 2D hint
+├── ui/AquariumVolume.kt     # SpatialView, inventory sidebar, trash and fish stats panel
 ├── scene/AquariumConfig.kt  # fish specs, palette + tank proportions (data)
-├── scene/AquariumScene.kt   # builds tank, decor, fish, bubbles; addFish()
+├── scene/AquariumCatalog.kt # store-ready item IDs, prices, unlock state and spawn specs
+├── scene/AquariumScene.kt   # scene ownership, spawning, deletion and fish-life simulation
 └── ecs/
+    ├── AquariumLife.kt      # fish, collectible poop and stable instance components
     ├── Boids.kt             # BoidComponent + BoidSystem (separation/alignment/cohesion)
     ├── Movable.kt           # Drag bounds and lifecycle state shared by fish and decor
     ├── TailWag.kt           # TailWagComponent + TailWagSystem
@@ -72,12 +79,29 @@ and roll banks into turns. While a fish is dragged, its flock update pauses unti
 Neighbour search is O(n²), which is fine for tens of fish. For hundreds, swap the inner loop for a
 spatial hash grid.
 
+### Catalog and fish care
+
+- Expand the left sidebar, scroll through its entries, and drag an item into the aquarium to spawn
+  it at the drop point.
+- Drag an existing fish, rock, or plant below and to the right of the tank, onto the trash panel,
+  then release to delete it. Releasing elsewhere outside the tank returns it to valid tank bounds.
+- Tap a fish to show its attached details panel. Edit its name or select **Feed fish**; hunger rises
+  over time and feeding schedules another poop.
+- Tap highlighted poop to collect one coin. Coins are shown in the top status panel.
+
+`AquariumCatalog` already gives every item a stable catalog ID, future coin price, unlock flag, and
+spawn specification. `SceneElementComponent` gives every spawned element a stable runtime instance
+ID. A future store can replace `initiallyUnlocked` with persisted ownership without changing scene
+construction or the sidebar.
+
 ### Extending it
 
 - **Add fish in code**: call `scene.addFish(FishSpec(...))` with any colours you like, or use
   `scene.addRandomFish()` to pick a random palette colour, size, and speed.
 - **Change the starting shoal**: append a `FishSpec` to `AquariumConfig.FISH`, or edit the colour
   palette in `AquariumConfig.PALETTE`.
+- **Add catalog inventory**: add a `CatalogItem` to `AquariumCatalog.items`. Fish entries carry a
+  `FishSpec`; decor entries select a procedural family and scale.
 - **Tune the flock**: the steering weights, acceleration cap, and drag-shake settings are constants
   at the bottom of `ecs/Boids.kt`; neighbour and separation radii are set per fish in `spawnFish`.
 - **Add behaviour**: create a `Component` (override `clone()`) and a `System`, then register the

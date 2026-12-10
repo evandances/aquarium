@@ -32,7 +32,7 @@ object AquariumConfig {
 
     const val FRAME_THICKNESS = 0.008f
     const val SAND_HEIGHT = 0.07f
-    const val FISH_LENGTH_RATIO = 0.12f
+    const val FISH_LENGTH_RATIO = 0.095f
 
     private const val TWO_PI = 6.2831855f
 
