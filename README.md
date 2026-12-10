@@ -2,8 +2,8 @@
 
 A small, extensible aquarium that lives in a **volumetric window**. A glass tank floats in space
 with a shoal of procedural fish that flock and steer around each other, wagging tails, rising
-bubbles, sand, rocks and seaweed. Tap **Add fish** to spawn any number of extra fish at runtime, or
-tap an existing fish to make it dart away from the shoal.
+bubbles, sand, rocks and seaweed. Gaze at a fish, rock, or plant to highlight it, then drag it to a
+new position. Fish pause their flocking motion and shake while they are being dragged.
 
 Everything is generated in code from primitives (`MeshResource.createSphere/Box/Cone`), so there
 are no model files to download and the APK stays around 11 MB.
@@ -44,11 +44,12 @@ device.
 app/src/main/java/com/pico/spatial/sample/aquarium/
 ├── Main.kt                  # DefaultWindowContainer + PicoTheme + AquariumVolume
 ├── platform/                # SpatialApplication (launch) and LaunchActivity
-├── ui/AquariumVolume.kt     # SpatialView, tap gesture, 2D hint
+├── ui/AquariumVolume.kt     # SpatialView, drag gesture, 2D hint
 ├── scene/AquariumConfig.kt  # fish specs, palette + tank proportions (data)
 ├── scene/AquariumScene.kt   # builds tank, decor, fish, bubbles; addFish()
 └── ecs/
     ├── Boids.kt             # BoidComponent + BoidSystem (separation/alignment/cohesion)
+    ├── Movable.kt           # Drag bounds and lifecycle state shared by fish and decor
     ├── TailWag.kt           # TailWagComponent + TailWagSystem
     └── Bubbles.kt           # BubbleComponent + BubbleSystem
 ```
@@ -65,21 +66,20 @@ neighbour radii). `BoidSystem` runs each frame and adds four steering forces:
   explore.
 
 Each force is clamped to a maximum steering force, then the velocity is limited to the fish's cruise
-speed (or a temporary higher cap after a tap). Orientation comes from the velocity: yaw faces the
-heading, pitch follows vertical movement, and roll banks into turns.
+speed. Orientation comes from the velocity: yaw faces the heading, pitch follows vertical movement,
+and roll banks into turns. While a fish is dragged, its flock update pauses until it is released.
 
 Neighbour search is O(n²), which is fine for tens of fish. For hundreds, swap the inner loop for a
 spatial hash grid.
 
 ### Extending it
 
-- **Add fish at runtime**: the **Add fish** button calls `scene.addRandomFish()`, which picks a random
-  palette colour, size and speed. For full control, call `scene.addFish(FishSpec(...))` with any
-  colours you like — there is no fixed population.
+- **Add fish in code**: call `scene.addFish(FishSpec(...))` with any colours you like, or use
+  `scene.addRandomFish()` to pick a random palette colour, size, and speed.
 - **Change the starting shoal**: append a `FishSpec` to `AquariumConfig.FISH`, or edit the colour
   palette in `AquariumConfig.PALETTE`.
-- **Tune the flock**: the steering weights, acceleration cap and boost duration are constants at the
-  bottom of `ecs/Boids.kt`; neighbour and separation radii are set per fish in `spawnFish`.
+- **Tune the flock**: the steering weights, acceleration cap, and drag-shake settings are constants
+  at the bottom of `ecs/Boids.kt`; neighbour and separation radii are set per fish in `spawnFish`.
 - **Add behaviour**: create a `Component` (override `clone()`) and a `System`, then register the
   system in `AquariumVolume` with `registerSystem<MySystem>()`. Systems query entities with
   `EntityQueryCondition.hasComponent(...)` and run every frame with `context.deltaTime`.

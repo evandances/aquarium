@@ -12,15 +12,12 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-private const val BOOST_SECONDS = 1.5f
-
 /**
  * One fish in the flock. [velocity] is in metres per second; bounds are the inner volume the body
  * centre must stay inside. The local +X axis points out of the fish's nose, so the system turns the
  * entity to face its velocity.
  *
- * Tapping a fish calls [boost], which raises the speed cap briefly and pushes it along its current
- * heading, so the whole flock reacts with separation while one fish darts away.
+ * While the user drags a fish, flocking pauses and the root shakes around its current heading.
  */
 class BoidComponent(
     var velocity: Vector3,
@@ -36,15 +33,15 @@ class BoidComponent(
     val verticalPhase: Float,
 ) : Component() {
     var elapsed: Float = 0f
-    var boostRemaining: Float = 0f
     var previousYaw: Float = 0f
+    var dragElapsed: Float = 0f
 
-    fun boost() {
-        boostRemaining = BOOST_SECONDS
-        val speed = velocity.length()
-        if (speed > 1e-4f) {
-            velocity += velocity / speed * (maxSpeed * 0.85f)
-        }
+    fun beginDrag() {
+        dragElapsed = 0f
+    }
+
+    fun endDrag() {
+        dragElapsed = 0f
     }
 
     override fun clone(): BoidComponent =
@@ -62,8 +59,8 @@ class BoidComponent(
             verticalPhase = verticalPhase,
         ).also {
             it.elapsed = elapsed
-            it.boostRemaining = boostRemaining
             it.previousYaw = previousYaw
+            it.dragElapsed = dragElapsed
         }
 }
 
@@ -79,6 +76,7 @@ class BoidSystem : System() {
     private data class Member(
         val boid: BoidComponent,
         val transform: TransformComponent,
+        val movable: MovableComponent?,
     )
 
     override fun update(context: SceneUpdateContext) {
@@ -91,7 +89,11 @@ class BoidSystem : System() {
                 val boid = entity.components[BoidComponent::class.java] ?: return@mapNotNull null
                 val transform = entity.components[TransformComponent::class.java]
                     ?: return@mapNotNull null
-                Member(boid, transform)
+                Member(
+                    boid = boid,
+                    transform = transform,
+                    movable = entity.components[MovableComponent::class.java],
+                )
             }
         if (members.isEmpty()) return
 
@@ -99,6 +101,19 @@ class BoidSystem : System() {
             val boid = member.boid
             val position = member.transform.position
             boid.elapsed += dt
+
+            if (member.movable?.isDragging == true) {
+                boid.dragElapsed += dt
+                val shake = boid.dragElapsed * DRAG_SHAKE_SPEED
+                member.transform.setEulerAngles(
+                    EulerAngles(
+                        sin(shake * 0.83f) * DRAG_SHAKE_PITCH,
+                        boid.previousYaw + sin(shake * 1.17f) * DRAG_SHAKE_YAW,
+                        sin(shake) * DRAG_SHAKE_ROLL,
+                    )
+                )
+                return@forEach
+            }
 
             var separation = Vector3.ZERO
             var alignment = Vector3.ZERO
@@ -150,15 +165,11 @@ class BoidSystem : System() {
             acceleration += wanderForce(boid)
             acceleration = clampLength(acceleration, boid.maxForce * MAX_ACCELERATION_FACTOR)
 
-            val speedLimit = if (boid.boostRemaining > 0f) {
-                boid.maxSpeed * BOOST_SPEED_FACTOR
-            } else {
-                boid.maxSpeed
-            }
-            boid.velocity = clampSpeed(boid.velocity + acceleration * dt, boid.minSpeed, speedLimit)
-            if (boid.boostRemaining > 0f) {
-                boid.boostRemaining = (boid.boostRemaining - dt).coerceAtLeast(0f)
-            }
+            boid.velocity = clampSpeed(
+                boid.velocity + acceleration * dt,
+                boid.minSpeed,
+                boid.maxSpeed,
+            )
 
             val next = position + boid.velocity * dt
             val clamped = Vector3(
@@ -302,9 +313,12 @@ class BoidSystem : System() {
         const val BOUNDARY_WEIGHT = 2.2f
         const val WANDER_WEIGHT = 0.35f
         const val MAX_ACCELERATION_FACTOR = 2.5f
-        const val BOOST_SPEED_FACTOR = 2.2f
         const val BANK_FACTOR = 2.5f
         const val MAX_BANK_DEGREES = 18f
+        const val DRAG_SHAKE_SPEED = 24f
+        const val DRAG_SHAKE_PITCH = 5f
+        const val DRAG_SHAKE_YAW = 4f
+        const val DRAG_SHAKE_ROLL = 12f
         const val RAD_TO_DEG = 57.29578f
     }
 }

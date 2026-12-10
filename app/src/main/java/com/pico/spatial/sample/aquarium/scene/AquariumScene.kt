@@ -3,6 +3,7 @@ package com.pico.spatial.sample.aquarium.scene
 import com.pico.spatial.core.container.SpatialViewContent
 import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.Entity
+import com.pico.spatial.core.ecs.HoverEffectComponent
 import com.pico.spatial.core.ecs.InteractableComponent
 import com.pico.spatial.core.ecs.ModelComponent
 import com.pico.spatial.core.ecs.TransformComponent
@@ -17,6 +18,7 @@ import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.sample.aquarium.ecs.BoidComponent
 import com.pico.spatial.sample.aquarium.ecs.BubbleComponent
+import com.pico.spatial.sample.aquarium.ecs.MovableComponent
 import com.pico.spatial.sample.aquarium.ecs.TailWagComponent
 import kotlin.math.cos
 import kotlin.math.sin
@@ -29,8 +31,8 @@ import kotlin.random.Random
  * All coordinates are in metres. The tank root sits at the window centre and everything else is
  * positioned relative to it, which makes the layout independent of where the window is placed.
  *
- * Fish are independent entities with a [BoidComponent]; call [addFish] at any time to drop another
- * one into the tank. The flock takes care of the rest.
+ * Fish are independent entities with a [BoidComponent], while fish and decor roots also carry a
+ * [MovableComponent] so the UI can drag them without knowing how each object was built.
  */
 class AquariumScene(private val windowSize: Float) {
     private val tankWidth = windowSize * AquariumConfig.TANK_WIDTH
@@ -46,6 +48,7 @@ class AquariumScene(private val windowSize: Float) {
     private val sandTop = -halfHeight + frameThickness + sandHeight
 
     private var root: Entity? = null
+    private var draggedEntity: Entity? = null
     private var fishCounter = 0
 
     /** Number of fish currently in the tank. */
@@ -109,25 +112,52 @@ class AquariumScene(private val windowSize: Float) {
         return true
     }
 
-    /** Convenience for a UI button: spawn a completely random fish. */
+    /** Convenience for callers that want to spawn a completely random fish. */
     fun addRandomFish(): Boolean = addFish(AquariumConfig.randomFishSpec())
 
-    /** Taps from the spatial gesture detector land here; find the fish above the hit mesh. */
-    fun onTapped(hit: Entity?) {
-        var current = hit
-        while (current != null) {
-            val boid = current.components[BoidComponent::class.java]
-            if (boid != null) {
-                boid.boost()
-                return
-            }
-            current = current.getParent()
-        }
+    /** Whether [hit] is a movable root or one of its visual children. */
+    fun isMovable(hit: Entity): Boolean = findMovableRoot(hit) != null
+
+    /** Pause autonomous fish movement and start its drag animation, if this is a fish. */
+    fun beginDrag(hit: Entity?) {
+        val entity = findMovableRoot(hit) ?: return
+        draggedEntity?.takeIf { it !== entity }?.let(::finishDrag)
+        draggedEntity = entity
+        entity.components[MovableComponent::class.java]?.isDragging = true
+        entity.components[BoidComponent::class.java]?.beginDrag()
+    }
+
+    /** Move a fish or prop by a view-local delta, keeping its centre inside the tank. */
+    fun dragBy(hit: Entity?, delta: Vector3) {
+        val entity = draggedEntity ?: findMovableRoot(hit) ?: return
+        val movable = entity.components[MovableComponent::class.java] ?: return
+        val transform = entity.components[TransformComponent::class.java] ?: return
+        val next = transform.position + delta
+        transform.setPosition(
+            Vector3(
+                next.x.coerceIn(movable.boundsMin.x, movable.boundsMax.x),
+                next.y.coerceIn(movable.boundsMin.y, movable.boundsMax.y),
+                next.z.coerceIn(movable.boundsMin.z, movable.boundsMax.z),
+            )
+        )
+    }
+
+    /** Resume autonomous fish movement and stop its drag animation. */
+    fun endDrag(hit: Entity?) {
+        val entity = draggedEntity ?: findMovableRoot(hit) ?: return
+        finishDrag(entity)
+        if (draggedEntity === entity) draggedEntity = null
+    }
+
+    private fun finishDrag(entity: Entity) {
+        entity.components[MovableComponent::class.java]?.isDragging = false
+        entity.components[BoidComponent::class.java]?.endDrag()
     }
 
     fun dispose() {
         val tank = root ?: return
         root = null
+        draggedEntity = null
         tank.removeFromParent()
         tank.destroy(true)
     }
@@ -190,7 +220,7 @@ class AquariumScene(private val windowSize: Float) {
         )
         rocks.forEachIndexed { index, (xRatio, zRatio, scale) ->
             val radius = windowSize * 0.045f * scale
-            addMesh(
+            val rock = addMesh(
                 tank, "rock-$index", sphereMesh, rockMaterial,
                 Vector3(
                     windowSize * xRatio,
@@ -198,6 +228,11 @@ class AquariumScene(private val windowSize: Float) {
                     windowSize * zRatio,
                 ),
                 Vector3(radius * 1.3f, radius * 0.8f, radius),
+            )
+            makeMovable(
+                rock,
+                collisionShape = ShapeResource.createSphere(radius * 1.3f),
+                halfExtents = Vector3(radius * 1.3f, radius * 0.8f, radius),
             )
         }
 
@@ -211,11 +246,17 @@ class AquariumScene(private val windowSize: Float) {
         )
         plants.forEachIndexed { index, p ->
             val height = windowSize * 0.14f * p[2]
-            addMesh(
+            val radius = windowSize * 0.016f
+            val plant = addMesh(
                 tank, "plant-$index", coneMesh, plantMaterial,
                 Vector3(windowSize * p[0], sandTop + height / 2f, windowSize * p[1]),
-                Vector3(windowSize * 0.016f, height, windowSize * 0.016f),
+                Vector3(radius, height, radius),
                 EulerAngles(0f, 0f, p[3]),
+            )
+            makeMovable(
+                plant,
+                collisionShape = ShapeResource.createBox(Vector3(radius * 2f, height, radius * 2f)),
+                halfExtents = Vector3(radius, height / 2f, radius),
             )
         }
     }
@@ -268,6 +309,8 @@ class AquariumScene(private val windowSize: Float) {
             verticalPhase = spec.verticalPhase,
         )
         fish.components[InteractableComponent::class.java] = InteractableComponent()
+        fish.components[HoverEffectComponent::class.java] = HoverEffectComponent()
+        fish.components[MovableComponent::class.java] = MovableComponent(boundsMin, boundsMax)
         fish.components[CollisionComponent::class.java] = CollisionComponent(
             collisionShape = listOf(ShapeResource.createSphere(length * 0.8f)),
             physicsMaterial = physicsMaterial,
@@ -325,6 +368,39 @@ class AquariumScene(private val windowSize: Float) {
         }
 
         tank.addChild(fish)
+    }
+
+    private fun makeMovable(
+        entity: Entity,
+        collisionShape: ShapeResource,
+        halfExtents: Vector3,
+    ) {
+        val boundsMin = Vector3(
+            -halfWidth + frameThickness + halfExtents.x,
+            sandTop + halfExtents.y,
+            -halfDepth + frameThickness + halfExtents.z,
+        )
+        val boundsMax = Vector3(
+            halfWidth - frameThickness - halfExtents.x,
+            halfHeight - frameThickness - halfExtents.y,
+            halfDepth - frameThickness - halfExtents.z,
+        )
+        entity.components[InteractableComponent::class.java] = InteractableComponent()
+        entity.components[HoverEffectComponent::class.java] = HoverEffectComponent()
+        entity.components[MovableComponent::class.java] = MovableComponent(boundsMin, boundsMax)
+        entity.components[CollisionComponent::class.java] = CollisionComponent(
+            collisionShape = listOf(collisionShape),
+            physicsMaterial = physicsMaterial,
+        )
+    }
+
+    private fun findMovableRoot(hit: Entity?): Entity? {
+        var current = hit
+        while (current != null) {
+            if (current.components[MovableComponent::class.java] != null) return current
+            current = current.getParent()
+        }
+        return null
     }
 
     private fun buildBubbles(tank: Entity) {
