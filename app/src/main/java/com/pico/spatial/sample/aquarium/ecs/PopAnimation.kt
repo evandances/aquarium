@@ -49,6 +49,7 @@ class PopAnimationSystem : System() {
             }
 
         finished.forEach { entity ->
+            if (!entity.valid) return@forEach
             entity.removeFromParent()
             entity.destroy(true)
         }

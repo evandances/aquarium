@@ -1,0 +1,181 @@
+material {
+    name : AquariumWaterRipple,
+    guid : "87e7f4db-7bbc-4ad4-a991-a6df06cb812e",
+    shadingModel : lit,
+    blending : transparent,
+    doubleSided : true,
+    depthWrite : false,
+    parameters : [
+        { type : float,  name : waterTime,     default : 0.0 },
+        { type : float4, name : waterSettings, default : [1.0, 1.0, 1.0, 0.014] },
+        { type : float4, name : ripple0,       default : [0.0, 0.0, 0.0, 0.0] },
+        { type : float4, name : ripple1,       default : [0.0, 0.0, 0.0, 0.0] },
+        { type : float4, name : ripple2,       default : [0.0, 0.0, 0.0, 0.0] },
+        { type : float4, name : ripple3,       default : [0.0, 0.0, 0.0, 0.0] },
+        { type : float4, name : ripple4,       default : [0.0, 0.0, 0.0, 0.0] },
+        { type : float4, name : ripple5,       default : [0.0, 0.0, 0.0, 0.0] },
+        { type : float4, name : ripple6,       default : [0.0, 0.0, 0.0, 0.0] },
+        { type : float4, name : ripple7,       default : [0.0, 0.0, 0.0, 0.0] }
+    ],
+    variantFilter : [skinning],
+    requires : [uv0, normal],
+    customSurfaceShading : false
+}
+
+common {
+    #define FLIP_UV_ATTRIBUTE
+    #include "engine/common/common_shader_graph.glsl"
+    #include "engine/common/common_colorspace.glsl"
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        material.baseColor = vec4(0.20, 0.66, 0.88, 0.42);
+        material.metallic = 0.0;
+        material.roughness = 0.08;
+        material.reflectance = 0.42;
+        material.clearCoat = 0.72;
+        material.clearCoatRoughness = 0.08;
+        material.ambientOcclusion = 1.0;
+        prepareMaterial(material);
+    }
+}
+
+vertex {
+    const float TWO_PI = 6.28318530718;
+    const float RIPPLE_DURATION = 3.8;
+    const float RIPPLE_WAVELENGTH_RATIO = 0.14;
+    const float RIPPLE_SPEED_RATIO = 0.78;
+    const float RIPPLE_DAMPING = 1.18;
+    const float RING_WIDTH_RATIO = 0.58;
+    const float FINE_RING_FREQUENCY = 2.1;
+    const float FINE_RING_DRIFT = 2.4;
+    const float FINE_RING_STRENGTH = 0.20;
+    const float FINE_RING_WIDTH_RATIO = 0.95;
+    const float TRAILING_RING_FREQUENCY = 0.55;
+    const float TRAILING_RING_STRENGTH = 0.14;
+    const float TRAILING_RING_WIDTH_RATIO = 1.45;
+    const float EDGE_FADE_RATIO = 0.08;
+    const float MAX_AMPLITUDE_MULTIPLIER = 3.0;
+    const float SUBTLE_STRENGTH_FULL = 0.30;
+    const float SUBTLE_SIZE_SCALE = 0.28;
+    const float SUBTLE_DURATION_SCALE = 0.38;
+    // Keep this in sync with WATER_GRID_SIZE - 1 in WaterRipple.kt.
+    const float WATER_GRID_SEGMENTS = 39.0;
+    const float MIN_WAVELENGTH_GRID_STEPS = 5.0;
+    const float FINE_RING_MIN_SAMPLES = 2.0;
+    const float FINE_RING_FULL_SAMPLES = 6.0;
+
+    float rippleHeight(vec2 point, vec4 ripple, float minimumDimension, float amplitude) {
+        float age = materialParams.waterTime - ripple.z;
+        if (ripple.w <= 0.0 || age < 0.0) {
+            return 0.0;
+        }
+
+        float fullSizeFactor = smoothstep(0.08, SUBTLE_STRENGTH_FULL, ripple.w);
+        float sizeScale = mix(SUBTLE_SIZE_SCALE, 1.0, fullSizeFactor);
+        float durationScale = mix(SUBTLE_DURATION_SCALE, 1.0, fullSizeFactor);
+        if (age >= RIPPLE_DURATION * durationScale) {
+            return 0.0;
+        }
+
+        // Do not ask the mesh to represent waves smaller than its sampling resolution. Without
+        // this low-pass limit, subtle and fine rings can become shorter than one grid cell and
+        // alias into visibly angular or shimmering contours.
+        float gridSpacing =
+            max(materialParams.waterSettings.x, materialParams.waterSettings.y) /
+            WATER_GRID_SEGMENTS;
+        float requestedWavelength =
+            minimumDimension * RIPPLE_WAVELENGTH_RATIO * sizeScale;
+        float wavelength =
+            max(requestedWavelength, gridSpacing * MIN_WAVELENGTH_GRID_STEPS);
+        float waveFront = minimumDimension * RIPPLE_SPEED_RATIO * age * sizeScale;
+        float distanceToCenter = length(point - ripple.xy);
+        float distanceFromFront = abs(distanceToCenter - waveFront);
+        float phase = (distanceToCenter - waveFront) * TWO_PI / wavelength;
+        float fineSamplesPerWavelength =
+            wavelength / (gridSpacing * FINE_RING_FREQUENCY);
+        float fineRingVisibility =
+            smoothstep(
+                FINE_RING_MIN_SAMPLES,
+                FINE_RING_FULL_SAMPLES,
+                fineSamplesPerWavelength
+            );
+        float primaryRing =
+            -cos(phase) * exp(-distanceFromFront / (wavelength * RING_WIDTH_RATIO));
+        float fineRing =
+            sin(phase * FINE_RING_FREQUENCY + age * FINE_RING_DRIFT) *
+            FINE_RING_STRENGTH *
+            fineRingVisibility *
+            exp(-distanceFromFront / (wavelength * FINE_RING_WIDTH_RATIO));
+        float trailingRing =
+            -cos(phase * TRAILING_RING_FREQUENCY) *
+            TRAILING_RING_STRENGTH *
+            exp(-distanceFromFront / (wavelength * TRAILING_RING_WIDTH_RATIO));
+
+        return
+            (primaryRing + fineRing + trailingRing) *
+            amplitude *
+            ripple.w *
+            exp(-age * RIPPLE_DAMPING);
+    }
+
+    float waterHeight(vec2 point) {
+        float width = materialParams.waterSettings.x;
+        float depth = materialParams.waterSettings.y;
+        float minimumDimension = materialParams.waterSettings.z;
+        float amplitude = materialParams.waterSettings.w;
+        float edgeDistance =
+            max(min(width * 0.5 - abs(point.x), depth * 0.5 - abs(point.y)), 0.0);
+        float edgeFade = clamp(edgeDistance / (minimumDimension * EDGE_FADE_RATIO), 0.0, 1.0);
+
+        float height = 0.0;
+        height += rippleHeight(point, materialParams.ripple0, minimumDimension, amplitude);
+        height += rippleHeight(point, materialParams.ripple1, minimumDimension, amplitude);
+        height += rippleHeight(point, materialParams.ripple2, minimumDimension, amplitude);
+        height += rippleHeight(point, materialParams.ripple3, minimumDimension, amplitude);
+        height += rippleHeight(point, materialParams.ripple4, minimumDimension, amplitude);
+        height += rippleHeight(point, materialParams.ripple5, minimumDimension, amplitude);
+        height += rippleHeight(point, materialParams.ripple6, minimumDimension, amplitude);
+        height += rippleHeight(point, materialParams.ripple7, minimumDimension, amplitude);
+        return clamp(
+            height * edgeFade,
+            -amplitude * MAX_AMPLITUDE_MULTIPLIER,
+            amplitude * MAX_AMPLITUDE_MULTIPLIER
+        );
+    }
+
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec2 size = materialParams.waterSettings.xy;
+        // FLIP_UV_ATTRIBUTE reverses V; invert it here so ripple Z matches mesh-local Z.
+        vec2 point = vec2(
+            (material.uv0.x - 0.5) * size.x,
+            (0.5 - material.uv0.y) * size.y
+        );
+        float height = waterHeight(point);
+
+        // Centered differences at the actual mesh spacing keep lighting band-limited to the same
+        // surface the triangles represent instead of sampling details much finer than the grid.
+        float sampleDistanceX = size.x / WATER_GRID_SEGMENTS;
+        float sampleDistanceZ = size.y / WATER_GRID_SEGMENTS;
+        float slopeX =
+            (waterHeight(point + vec2(sampleDistanceX, 0.0)) -
+                waterHeight(point - vec2(sampleDistanceX, 0.0))) /
+            (2.0 * sampleDistanceX);
+        float slopeZ =
+            (waterHeight(point + vec2(0.0, sampleDistanceZ)) -
+                waterHeight(point - vec2(0.0, sampleDistanceZ))) /
+            (2.0 * sampleDistanceZ);
+        vec3 modelNormal = normalize(vec3(-slopeX, 1.0, -slopeZ));
+        vec3 modelOffset = vec3(0.0, height, 0.0);
+
+        if (SPATIAL_PIPELINE) {
+            mat4 modelToRoot = inverse(getWorldToRootMatrix());
+            material.worldPosition.xyz += mulMat3x3Float3(modelToRoot, modelOffset);
+            material.worldNormal = normalize(mulMat3x3Float3(modelToRoot, modelNormal));
+        } else {
+            material.worldPosition.xyz += modelOffset;
+            material.worldNormal = modelNormal;
+        }
+    }
+}

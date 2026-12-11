@@ -7,6 +7,7 @@ import com.pico.spatial.core.ecs.SceneUpdateContext
 import com.pico.spatial.core.ecs.System
 import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.math.Vector3
+import com.pico.spatial.sample.aquarium.scene.FishSpec
 
 /** Per-fish simulation state. Hunger is a percentage where 100 means very hungry. */
 class FishLifeComponent(
@@ -28,8 +29,11 @@ class PoopComponent(val coinValue: Int = 1) : Component() {
 class SceneElementComponent(
     val instanceId: Long,
     val catalogId: String,
+    val scale: Float,
+    val fishSpec: FishSpec? = null,
 ) : Component() {
-    override fun clone(): SceneElementComponent = SceneElementComponent(instanceId, catalogId)
+    override fun clone(): SceneElementComponent =
+        SceneElementComponent(instanceId, catalogId, scale, fishSpec)
 }
 
 /** Identifies one of the reusable 3D models displayed on the catalog shelf. */

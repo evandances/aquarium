@@ -5,6 +5,7 @@ import com.pico.spatial.core.ecs.Component
 import com.pico.spatial.core.ecs.EntityQueryCondition
 import com.pico.spatial.core.ecs.SceneUpdateContext
 import com.pico.spatial.core.ecs.System
+import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.MeshIndexSizeType
 import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.MeshVertexAttribute
@@ -14,117 +15,229 @@ import com.pico.spatial.core.ecs.resource.RawMesh
 import com.pico.spatial.core.ecs.resource.RawMeshDescriptorBuilder
 import com.pico.spatial.core.ecs.resource.RawMeshStreamAttribute
 import com.pico.spatial.core.ecs.resource.RawMeshStreamLayout
+import com.pico.spatial.core.ecs.resource.ShaderGraphMaterial
 import com.pico.spatial.core.math.Vector3
+import com.pico.spatial.core.math.Vector4
 import java.nio.ByteBuffer
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.exp
+import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.sqrt
 
-/** A dynamic top-water mesh that can carry several independently expanding tap ripples. */
+/**
+ * Lightweight CPU state for a GPU-deformed water surface.
+ *
+ * Each interaction updates one small ripple uniform. The vertex shader owns all distance, wave,
+ * damping, displacement, and normal calculations; no vertex data is rewritten after creation.
+ */
 class WaterRippleComponent(
-    val mesh: MeshResource,
+    private val material: ShaderGraphMaterial,
     val width: Float,
     val depth: Float,
 ) : Component() {
-    private val ripples = ArrayDeque<Ripple>()
-    private var surfaceIsDeformed = false
+    private var elapsedSeconds = 0f
+    private var activeUntilSeconds = 0f
+    private var nextRippleSlot = 0
+    private var isAnimating = false
 
-    fun addRipple(x: Float, z: Float) {
-        if (ripples.size >= MAX_RIPPLES) ripples.removeFirst()
-        ripples.addLast(
-            Ripple(
-                x = x.coerceIn(-width / 2f, width / 2f),
-                z = z.coerceIn(-depth / 2f, depth / 2f),
-            )
-        )
-    }
-
-    /** Returns true while the mesh needs a dynamic vertex-buffer update. */
-    internal fun advance(deltaSeconds: Float): Boolean {
-        ripples.forEach { it.elapsedSeconds += deltaSeconds.coerceAtLeast(0f) }
-        ripples.removeAll { it.elapsedSeconds >= RIPPLE_DURATION_SECONDS }
-
-        if (ripples.isNotEmpty()) {
-            surfaceIsDeformed = true
-            return true
-        }
-        if (!surfaceIsDeformed) return false
-
-        // Submit one final flat frame after the last ripple expires.
-        surfaceIsDeformed = false
-        return true
-    }
-
-    internal fun heightAt(x: Float, z: Float): Float {
-        if (ripples.isEmpty()) return 0f
-
+    init {
         val minimumDimension = min(width, depth)
-        val amplitude = minimumDimension * RIPPLE_AMPLITUDE_RATIO
-        val wavelength = minimumDimension * RIPPLE_WAVELENGTH_RATIO
-        val speed = minimumDimension * RIPPLE_SPEED_RATIO
-        val edgeDistance = min(width / 2f - abs(x), depth / 2f - abs(z)).coerceAtLeast(0f)
-        val edgeFade = (edgeDistance / (minimumDimension * EDGE_FADE_RATIO)).coerceIn(0f, 1f)
-
-        var height = 0f
-        ripples.forEach { ripple ->
-            val dx = x - ripple.x
-            val dz = z - ripple.z
-            val distance = sqrt(dx * dx + dz * dz)
-            val waveFront = speed * ripple.elapsedSeconds
-            val distanceFromFront = abs(distance - waveFront)
-            val ringEnvelope = exp(-distanceFromFront / (wavelength * RING_WIDTH_RATIO))
-            val timeEnvelope = exp(-ripple.elapsedSeconds * RIPPLE_DAMPING)
-            val phase = (distance - waveFront) * TWO_PI / wavelength
-            height += -cos(phase) * amplitude * ringEnvelope * timeEnvelope
+        material.setParameter(
+            WATER_SETTINGS_PARAMETER,
+            Vector4(
+                width,
+                depth,
+                minimumDimension,
+                minimumDimension * RIPPLE_AMPLITUDE_RATIO,
+            ),
+        )
+        material.setParameter(WATER_TIME_PARAMETER, elapsedSeconds)
+        repeat(MAX_RIPPLES) { slot ->
+            material.setParameter(rippleParameter(slot), Vector4.ZERO)
         }
-        return (height * edgeFade)
-            .coerceIn(
-                -amplitude * MAX_AMPLITUDE_MULTIPLIER,
-                amplitude * MAX_AMPLITUDE_MULTIPLIER,
-            )
     }
 
-    override fun clone(): WaterRippleComponent = WaterRippleComponent(mesh, width, depth)
+    fun addRipple(x: Float, z: Float, strength: Float = 1f) {
+        material.setParameter(
+            rippleParameter(nextRippleSlot),
+            Vector4(
+                x.coerceIn(-width / 2f, width / 2f),
+                z.coerceIn(-depth / 2f, depth / 2f),
+                elapsedSeconds,
+                strength.coerceIn(MIN_RIPPLE_STRENGTH, MAX_RIPPLE_STRENGTH),
+            ),
+        )
+        material.setParameter(WATER_TIME_PARAMETER, elapsedSeconds)
+        nextRippleSlot = (nextRippleSlot + 1) % MAX_RIPPLES
+        activeUntilSeconds = maxOf(activeUntilSeconds, elapsedSeconds + RIPPLE_DURATION_SECONDS)
+        isAnimating = true
+    }
 
-    private data class Ripple(
-        val x: Float,
-        val z: Float,
-        var elapsedSeconds: Float = 0f,
-    )
+    internal fun contains(x: Float, z: Float): Boolean =
+        x in -width / 2f..width / 2f && z in -depth / 2f..depth / 2f
+
+    internal val movableTrailSpacing: Float
+        get() = min(width, depth) * MOVABLE_TRAIL_SPACING_RATIO
+
+    internal fun movableRippleStrength(motionSpeed: Float): Float {
+        val waterLengthsPerSecond = motionSpeed / min(width, depth)
+        val speedFactor =
+            (waterLengthsPerSecond / MOVABLE_MAX_STRENGTH_SPEED).coerceIn(0f, 1f)
+        return MOVABLE_MIN_RIPPLE_STRENGTH +
+            (MOVABLE_MAX_RIPPLE_STRENGTH - MOVABLE_MIN_RIPPLE_STRENGTH) * speedFactor
+    }
+
+    internal fun advance(deltaSeconds: Float) {
+        elapsedSeconds += deltaSeconds.coerceAtLeast(0f)
+        if (!isAnimating) return
+
+        // This is the only per-frame CPU-to-GPU transfer for water animation.
+        material.setParameter(WATER_TIME_PARAMETER, elapsedSeconds)
+        if (elapsedSeconds >= activeUntilSeconds) isAnimating = false
+    }
+
+    override fun clone(): WaterRippleComponent = WaterRippleComponent(material, width, depth)
 
     private companion object {
         const val MAX_RIPPLES = 8
-        const val RIPPLE_DURATION_SECONDS = 3.2f
-        const val RIPPLE_AMPLITUDE_RATIO = 0.018f
-        const val RIPPLE_WAVELENGTH_RATIO = 0.18f
-        const val RIPPLE_SPEED_RATIO = 0.72f
-        const val RIPPLE_DAMPING = 1.35f
-        const val RING_WIDTH_RATIO = 0.62f
-        const val EDGE_FADE_RATIO = 0.10f
-        const val MAX_AMPLITUDE_MULTIPLIER = 3f
-        val TWO_PI = (PI * 2.0).toFloat()
+        const val MIN_RIPPLE_STRENGTH = 0.02f
+        const val MAX_RIPPLE_STRENGTH = 1.25f
+        const val MOVABLE_MIN_RIPPLE_STRENGTH = 0.35f
+        const val MOVABLE_MAX_RIPPLE_STRENGTH = MAX_RIPPLE_STRENGTH
+        const val MOVABLE_MAX_STRENGTH_SPEED = 3f
+        const val MOVABLE_TRAIL_SPACING_RATIO = 0.04f
+        const val RIPPLE_DURATION_SECONDS = 3.8f
+        const val RIPPLE_AMPLITUDE_RATIO = 0.014f
+        const val WATER_TIME_PARAMETER = "waterTime"
+        const val WATER_SETTINGS_PARAMETER = "waterSettings"
+
+        fun rippleParameter(slot: Int): String = "ripple$slot"
     }
 }
 
 class WaterRippleSystem : System() {
     override fun update(context: SceneUpdateContext) {
+        val waterEntity =
+            context.scene
+                .queryEntity(EntityQueryCondition.hasComponent(WaterRippleComponent::class.java))
+                .firstOrNull() ?: return
+        val water = waterEntity.components[WaterRippleComponent::class.java] ?: return
+        val waterSurfaceY =
+            waterEntity.components[TransformComponent::class.java]?.position?.y ?: return
+
+        water.advance(context.deltaTime)
+
         context.scene
-            .queryEntity(EntityQueryCondition.hasComponent(WaterRippleComponent::class.java))
+            .queryEntity(EntityQueryCondition.hasComponent(MovableComponent::class.java))
             .forEach { entity ->
-                val water = entity.components[WaterRippleComponent::class.java] ?: return@forEach
-                if (!water.advance(context.deltaTime)) return@forEach
-                water.mesh.updateRawMeshVertexBuffer(WATER_VERTEX_BUFFER_SLOT) { buffer ->
-                    writeWaterVertices(buffer, water.width, water.depth, water)
-                    true
+                val movable = entity.components[MovableComponent::class.java] ?: return@forEach
+                val position =
+                    entity.components[TransformComponent::class.java]?.position ?: return@forEach
+                val previousPosition = movable.previousWaterSamplePosition
+                val previousY = previousPosition?.y
+                val halfExtentY = (waterSurfaceY - movable.boundsMax.y).coerceAtLeast(0f)
+                val crossedSurface =
+                    previousY?.let { previousCenterY ->
+                        if (position.y >= previousCenterY) {
+                            previousCenterY + halfExtentY <=
+                                waterSurfaceY + SURFACE_CROSSING_EPSILON &&
+                                position.y + halfExtentY >
+                                    waterSurfaceY + SURFACE_CROSSING_EPSILON
+                        } else {
+                            previousCenterY - halfExtentY >=
+                                waterSurfaceY - SURFACE_CROSSING_EPSILON &&
+                                position.y - halfExtentY <
+                                    waterSurfaceY - SURFACE_CROSSING_EPSILON
+                        }
+                    } ?: false
+                val isInsideWater = water.contains(position.x, position.z)
+                var emittedCrossingRipple = false
+                if (crossedSurface && isInsideWater) {
+                    val verticalDistance =
+                        previousY?.let { previousCenterY ->
+                            abs(position.y - previousCenterY)
+                        } ?: 0f
+                    val verticalSpeed =
+                        if (context.deltaTime > 0f) {
+                            verticalDistance / context.deltaTime
+                        } else {
+                            0f
+                        }
+                    water.addRipple(
+                        position.x,
+                        position.z,
+                        water.movableRippleStrength(verticalSpeed),
+                    )
+                    emittedCrossingRipple = true
+                }
+
+                val intersectsSurface =
+                    position.y - halfExtentY <= waterSurfaceY + SURFACE_CROSSING_EPSILON &&
+                        position.y + halfExtentY >= waterSurfaceY - SURFACE_CROSSING_EPSILON
+                if (movable.isDragging && intersectsSurface && isInsideWater) {
+                    val trailStart = movable.lastWaterTrailPosition
+                    if (trailStart == null) {
+                        if (!emittedCrossingRipple) {
+                            water.addRipple(
+                                position.x,
+                                position.z,
+                                water.movableRippleStrength(0f),
+                            )
+                        }
+                        movable.lastWaterTrailPosition = position
+                    } else {
+                        val distance = trailStart.horizontalDistanceTo(position)
+                        if (distance >= water.movableTrailSpacing) {
+                            val segmentCount =
+                                ceil(distance / water.movableTrailSpacing)
+                                    .toInt()
+                                    .coerceIn(1, MAX_MOVABLE_RIPPLES_PER_FRAME)
+                            val frameDistance =
+                                previousPosition?.horizontalDistanceTo(position) ?: distance
+                            val horizontalSpeed =
+                                if (context.deltaTime > 0f) frameDistance / context.deltaTime else 0f
+                            val strength = water.movableRippleStrength(horizontalSpeed)
+                            repeat(segmentCount) { index ->
+                                val progress = (index + 1f) / segmentCount
+                                water.addRipple(
+                                    x = trailStart.x + (position.x - trailStart.x) * progress,
+                                    z = trailStart.z + (position.z - trailStart.z) * progress,
+                                    strength = strength,
+                                )
+                            }
+                            movable.lastWaterTrailPosition = position
+                        }
+                    }
+                } else {
+                    movable.lastWaterTrailPosition = null
+                }
+                movable.previousWaterSamplePosition = position
+            }
+
+        context.scene
+            .queryEntity(EntityQueryCondition.hasComponent(BubbleComponent::class.java))
+            .forEach { entity ->
+                val bubble = entity.components[BubbleComponent::class.java] ?: return@forEach
+                if (bubble.consumeSurfaceArrival() && water.contains(bubble.x, bubble.z)) {
+                    water.addRipple(bubble.x, bubble.z, BUBBLE_RIPPLE_STRENGTH)
                 }
             }
     }
+
+    private companion object {
+        const val SURFACE_CROSSING_EPSILON = 0.0001f
+        const val BUBBLE_RIPPLE_STRENGTH = 0.06f
+        const val MAX_MOVABLE_RIPPLES_PER_FRAME = 8
+    }
 }
 
-/** Creates a horizontal dynamic grid with enough subdivisions for smooth localized ripples. */
+private fun Vector3.horizontalDistanceTo(other: Vector3): Float {
+    val deltaX = other.x - x
+    val deltaZ = other.z - z
+    return sqrt(deltaX * deltaX + deltaZ * deltaZ)
+}
+
+/** Creates the immutable horizontal grid that the water vertex shader displaces. */
 fun createWaterRippleMesh(width: Float, depth: Float): MeshResource {
     val vertexCount = WATER_GRID_SIZE * WATER_GRID_SIZE
     val indexCount = (WATER_GRID_SIZE - 1) * (WATER_GRID_SIZE - 1) * 6
@@ -168,7 +281,7 @@ fun createWaterRippleMesh(width: Float, depth: Float): MeshResource {
                 .vertexCount(vertexCount)
                 .indexCount(indexCount)
                 .indexType(MeshIndexSizeType.UNSIGNED_SHORT)
-                .isDynamic(true)
+                .isDynamic(false)
                 .boundingBox(
                     BoundingBox(
                         center = Vector3.ZERO,
@@ -182,7 +295,7 @@ fun createWaterRippleMesh(width: Float, depth: Float): MeshResource {
     return descriptor.use { value ->
         RawMesh.create(value).use { rawMesh ->
             check(rawMesh.populateVertexBuffer(WATER_VERTEX_BUFFER_SLOT) { buffer ->
-                writeWaterVertices(buffer, width, depth, null)
+                writeWaterVertices(buffer, width, depth)
                 true
             })
             check(rawMesh.populateIndicesBuffer { buffer ->
@@ -198,42 +311,23 @@ private fun writeWaterVertices(
     buffer: ByteBuffer,
     width: Float,
     depth: Float,
-    water: WaterRippleComponent?,
 ) {
     val xStep = width / (WATER_GRID_SIZE - 1)
     val zStep = depth / (WATER_GRID_SIZE - 1)
+
     for (zIndex in 0 until WATER_GRID_SIZE) {
         val z = -depth / 2f + zIndex * zStep
         for (xIndex in 0 until WATER_GRID_SIZE) {
             val x = -width / 2f + xIndex * xStep
-            val y = water?.heightAt(x, z) ?: 0f
-            val derivativeX =
-                if (water == null) {
-                    0f
-                } else {
-                    (water.heightAt(x + xStep / 2f, z) -
-                        water.heightAt(x - xStep / 2f, z)) / xStep
-                }
-            val derivativeZ =
-                if (water == null) {
-                    0f
-                } else {
-                    (water.heightAt(x, z + zStep / 2f) -
-                        water.heightAt(x, z - zStep / 2f)) / zStep
-                }
-            val normalLength = sqrt(derivativeX * derivativeX + 1f + derivativeZ * derivativeZ)
             val vertex = zIndex * WATER_GRID_SIZE + xIndex
             val offset = vertex * WATER_VERTEX_STRIDE
 
             buffer.putFloat(offset + WATER_POSITION_OFFSET, x)
-            buffer.putFloat(offset + WATER_POSITION_OFFSET + Float.SIZE_BYTES, y)
+            buffer.putFloat(offset + WATER_POSITION_OFFSET + Float.SIZE_BYTES, 0f)
             buffer.putFloat(offset + WATER_POSITION_OFFSET + Float.SIZE_BYTES * 2, z)
-            buffer.putFloat(offset + WATER_NORMAL_OFFSET, -derivativeX / normalLength)
-            buffer.putFloat(offset + WATER_NORMAL_OFFSET + Float.SIZE_BYTES, 1f / normalLength)
-            buffer.putFloat(
-                offset + WATER_NORMAL_OFFSET + Float.SIZE_BYTES * 2,
-                -derivativeZ / normalLength,
-            )
+            buffer.putFloat(offset + WATER_NORMAL_OFFSET, 0f)
+            buffer.putFloat(offset + WATER_NORMAL_OFFSET + Float.SIZE_BYTES, 1f)
+            buffer.putFloat(offset + WATER_NORMAL_OFFSET + Float.SIZE_BYTES * 2, 0f)
             buffer.putFloat(offset + WATER_UV_OFFSET, xIndex.toFloat() / (WATER_GRID_SIZE - 1))
             buffer.putFloat(
                 offset + WATER_UV_OFFSET + Float.SIZE_BYTES,
@@ -265,7 +359,7 @@ private fun writeWaterIndices(buffer: ByteBuffer) {
     }
 }
 
-private const val WATER_GRID_SIZE = 24
+private const val WATER_GRID_SIZE = 40
 private const val WATER_VERTEX_BUFFER_SLOT = 0
 private const val WATER_VERTEX_STRIDE = 32
 private const val WATER_POSITION_OFFSET = 0

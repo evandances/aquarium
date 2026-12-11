@@ -7,7 +7,8 @@ roughly four real model previews at a time, including partially revealed models 
 continuously through it or drag a visible translucent copy into the tank to add an item. A 3D trash
 bin sits beneath the shelf and lifts its lid only once a dragged object is inside the deletion zone.
 Gaze at any element to highlight it, move up to two elements at once, pop bubbles, or drag an object
-onto the bin to delete it. Tap the water's top surface to send a damped ripple across the tank.
+onto the bin to delete it. Tap or swipe across the water's top surface to send detailed, overlapping
+ripples across the tank; two hands can disturb the surface independently at the same time.
 
 Fish have names, hunger, and digestion state. Gaze and tap a fish to show its name and food bar
 above it. This clear overlay follows the fish's position while remaining upright; edit the name or
@@ -15,8 +16,9 @@ tap the bar to feed it. The panel stays open while its name field is focused, an
 from its × control, when the fish is tapped again, or after eight seconds. Fed fish produce
 collectible poop; tap the poop to remove it and earn a coin.
 
-Everything is generated in code from primitives (`MeshResource.createSphere/Box/Cone`), so there
-are no model files to download and the APK stays around 11 MB.
+All geometry is generated in code from primitives (`MeshResource.createSphere/Box/Cone`) or the
+water's static procedural grid, so there are no model files to download. The only custom rendering
+asset is the small compiled water shader bundle.
 
 ## Requirements
 
@@ -48,7 +50,7 @@ itself in `app/src/main/AndroidManifest.xml`:
 
 The aquarium still uses 1200 dp as its physical reference edge; the default extra width and height
 hold the shelf and trash without shrinking or obscuring the tank. Content bounds allow the volume
-to resize from `800x700x600` through `2400x2100x1800` dp while keeping the default proportions. The
+to resize from `240x210x180` through `3200x2800x2400` dp while keeping the default proportions. The
 current width drives one uniform root scale, so the aquarium, catalog, trash, attachments, physics
 world, and HUD grow or shrink together rather than exposing more empty container space.
 
@@ -66,7 +68,7 @@ app/src/main/java/com/pico/spatial/sample/aquarium/
     ├── AquariumLife.kt      # fish care, weighted sinking and catalog/runtime components
     ├── Boids.kt             # BoidComponent + BoidSystem (separation/alignment/cohesion)
     ├── Movable.kt           # Drag bounds and lifecycle state shared by fish and decor
-    ├── WaterRipple.kt       # Dynamic top-water mesh and tap-driven ripple simulation
+    ├── WaterRipple.kt       # Static top-water grid and lightweight GPU ripple uniform state
     ├── TailWag.kt           # TailWagComponent + TailWagSystem
     └── Bubbles.kt           # BubbleComponent + BubbleSystem
 ```
@@ -106,7 +108,18 @@ spatial hash grid.
   rises over time and feeding schedules another poop.
 - Tap highlighted poop to collect one coin. Coins are shown in the top status panel.
 - Tap a highlighted bubble to pop it.
-- Tap the water surface to create overlapping, outward-moving ripples.
+- Tap or swipe across the water surface to create overlapping, outward-moving ripples. Two hands
+  can draw separate ripple trails at the same time.
+- Moving a fish, rock, plant, or other movable object through the water surface in either direction
+  creates a ripple whose strength follows its vertical speed. Each bubble creates a short, subtle
+  ripple when it reaches the top of its rise cycle.
+
+The water grid is uploaded once and remains immutable. Tap and interpolated swipe samples rotate
+through eight `Vector4` shader slots; movable surface crossings and bubble arrivals feed those same
+slots. `WaterRippleSystem` otherwise sends only one scene-time float per active frame. The vertex
+shader in `water_ripple.bundle` evaluates the detailed primary, fine, and trailing rings, edge fade,
+displacement, and matching lit normals for all 1,600 vertices. No per-frame vertex array calculation
+or mesh-buffer upload remains on the CPU.
 
 `AquariumCatalog` already gives every item a stable catalog ID, future coin price, unlock flag, and
 spawn specification. `SceneElementComponent` gives every spawned element a stable runtime instance

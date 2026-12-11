@@ -5,6 +5,7 @@ import com.pico.spatial.core.ecs.CollisionComponent
 import com.pico.spatial.core.ecs.Entity
 import com.pico.spatial.core.ecs.HoverEffectComponent
 import com.pico.spatial.core.ecs.InteractableComponent
+import com.pico.spatial.core.ecs.LoadType
 import com.pico.spatial.core.ecs.LookAtComponent
 import com.pico.spatial.core.ecs.ModelComponent
 import com.pico.spatial.core.ecs.PhysicsVelocityComponent
@@ -12,12 +13,15 @@ import com.pico.spatial.core.ecs.PhysicsWorldComponent
 import com.pico.spatial.core.ecs.RigidBodyComponent
 import com.pico.spatial.core.ecs.SortAsUIElementComponent
 import com.pico.spatial.core.ecs.TransformComponent
+import com.pico.spatial.core.ecs.resource.AssetBundle
 import com.pico.spatial.core.ecs.resource.BlendingMode
 import com.pico.spatial.core.ecs.resource.Material
 import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.PhysicallyBasedMaterial
 import com.pico.spatial.core.ecs.resource.PhysicsMaterialResource
+import com.pico.spatial.core.ecs.resource.Resource
 import com.pico.spatial.core.ecs.resource.ShapeResource
+import com.pico.spatial.core.ecs.resource.ShaderGraphMaterial
 import com.pico.spatial.core.ecs.simulation.CollisionDetectionMode
 import com.pico.spatial.core.ecs.simulation.CollisionFilter
 import com.pico.spatial.core.ecs.simulation.CollisionInfoDetailLevel
@@ -28,6 +32,7 @@ import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.sample.aquarium.ecs.BoidComponent
+import com.pico.spatial.sample.aquarium.ecs.BoidObstacleComponent
 import com.pico.spatial.sample.aquarium.ecs.BubbleComponent
 import com.pico.spatial.sample.aquarium.ecs.CatalogControlAction
 import com.pico.spatial.sample.aquarium.ecs.CatalogControlComponent
@@ -38,12 +43,14 @@ import com.pico.spatial.sample.aquarium.ecs.FishStatsFollowComponent
 import com.pico.spatial.sample.aquarium.ecs.MovableComponent
 import com.pico.spatial.sample.aquarium.ecs.PoopComponent
 import com.pico.spatial.sample.aquarium.ecs.PopAnimationComponent
+import com.pico.spatial.sample.aquarium.ecs.RemoveOutsideWindowComponent
 import com.pico.spatial.sample.aquarium.ecs.SceneElementComponent
 import com.pico.spatial.sample.aquarium.ecs.SinkComponent
 import com.pico.spatial.sample.aquarium.ecs.TailWagComponent
 import com.pico.spatial.sample.aquarium.ecs.WaterRippleComponent
 import com.pico.spatial.sample.aquarium.ecs.createWaterRippleMesh
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
@@ -62,7 +69,10 @@ data class AquariumUiState(
 )
 
 /** Builds and owns all procedural aquarium entities plus their lightweight simulation state. */
-class AquariumScene(private val windowSize: Float) {
+class AquariumScene(
+    private val windowSize: Float,
+    private val restoredSnapshot: AquariumSceneSnapshot? = null,
+) {
     private val tankWidth = windowSize * AquariumConfig.TANK_WIDTH
     private val tankHeight = windowSize * AquariumConfig.TANK_HEIGHT
     private val tankDepth = windowSize * AquariumConfig.TANK_DEPTH
@@ -91,74 +101,90 @@ class AquariumScene(private val windowSize: Float) {
     private var catalogScrollPosition = 0f
     private var catalogExpanded = true
     private var trashLidPivot: Entity? = null
+    private var waterSurface: Entity? = null
+    private var waterAssetBundle: AssetBundle? = null
     private var uniformScale = 1f
+    private val sceneResources = mutableListOf<Resource>()
 
     var onUiStateChanged: ((AquariumUiState) -> Unit)? = null
 
     val fishCount: Int get() = fishEntities.size
+    val waterRippleStrokeSpacing: Float
+        get() = minOf(tankWidth, tankDepth) * WATER_RIPPLE_STROKE_SPACING_RATIO
 
-    private val boxMesh: MeshResource by lazy { MeshResource.createBox(Vector3(1f, 1f, 1f)) }
-    private val sphereMesh: MeshResource by lazy { MeshResource.createSphere(1f) }
-    private val coneMesh: MeshResource by lazy { MeshResource.createCone(1f, 1f) }
+    private val boxMesh: MeshResource by lazy {
+        sceneResource(MeshResource.createBox(Vector3(1f, 1f, 1f)))
+    }
+    private val sphereMesh: MeshResource by lazy { sceneResource(MeshResource.createSphere(1f)) }
+    private val coneMesh: MeshResource by lazy { sceneResource(MeshResource.createCone(1f, 1f)) }
 
     private val frameMaterial by lazy {
-        pbr(Color4(0.10f, 0.16f, 0.18f, 1f), roughness = 0.32f)
+        sceneResource(pbr(Color4(0.10f, 0.16f, 0.18f, 1f), roughness = 0.32f))
     }
     private val backdropMaterial by lazy {
-        pbr(Color4(0.015f, 0.075f, 0.14f, 1f), roughness = 0.9f)
+        sceneResource(pbr(Color4(0.015f, 0.075f, 0.14f, 1f), roughness = 0.9f))
     }
     private val sandMaterial by lazy {
-        pbr(Color4(0.80f, 0.70f, 0.50f, 1f), roughness = 0.95f)
+        sceneResource(pbr(Color4(0.80f, 0.70f, 0.50f, 1f), roughness = 0.95f))
     }
     private val rockMaterial by lazy {
-        pbr(Color4(0.33f, 0.32f, 0.31f, 1f), roughness = 0.85f)
+        sceneResource(pbr(Color4(0.33f, 0.32f, 0.31f, 1f), roughness = 0.85f))
     }
     private val plantMaterial by lazy {
-        pbr(Color4(0.10f, 0.52f, 0.26f, 1f), roughness = 0.7f)
+        sceneResource(pbr(Color4(0.10f, 0.52f, 0.26f, 1f), roughness = 0.7f))
     }
     private val poopMaterial by lazy {
-        pbr(Color4(0.30f, 0.16f, 0.07f, 1f), roughness = 0.92f)
+        sceneResource(pbr(Color4(0.30f, 0.16f, 0.07f, 1f), roughness = 0.92f))
     }
     private val catalogMaterial by lazy {
-        pbr(
-            Color4(0.08f, 0.20f, 0.24f, 0.72f),
-            roughness = 0.72f,
-            blending = BlendingMode.TRANSPARENT,
+        sceneResource(
+            pbr(
+                Color4(0.08f, 0.20f, 0.24f, 0.72f),
+                roughness = 0.72f,
+                blending = BlendingMode.TRANSPARENT,
+            )
         )
     }
     private val catalogAccentMaterial by lazy {
-        pbr(Color4(0.18f, 0.70f, 0.72f, 1f), roughness = 0.38f)
+        sceneResource(pbr(Color4(0.18f, 0.70f, 0.72f, 1f), roughness = 0.38f))
+    }
+    private val catalogClipMaterial by lazy {
+        sceneResource(pbr(Color4(0.08f, 0.20f, 0.24f, 1f), roughness = 0.72f))
     }
     private val trashMaterial by lazy {
-        pbr(Color4(0.64f, 0.11f, 0.12f, 1f), roughness = 0.65f)
+        sceneResource(pbr(Color4(0.64f, 0.11f, 0.12f, 1f), roughness = 0.65f))
     }
     private val trashAccentMaterial by lazy {
-        pbr(Color4(0.96f, 0.34f, 0.24f, 1f), roughness = 0.42f)
+        sceneResource(pbr(Color4(0.96f, 0.34f, 0.24f, 1f), roughness = 0.42f))
     }
     private val bubbleMaterial by lazy {
-        pbr(
-            Color4(0.85f, 0.95f, 1f, 0.22f),
-            roughness = 0.05f,
-            blending = BlendingMode.TRANSPARENT,
+        sceneResource(
+            pbr(
+                Color4(0.85f, 0.95f, 1f, 0.22f),
+                roughness = 0.05f,
+                blending = BlendingMode.TRANSPARENT,
+            )
         )
     }
     private val waterMaterial by lazy {
-        pbr(
-            Color4(0.20f, 0.66f, 0.88f, 0.34f),
-            roughness = 0.05f,
-            blending = BlendingMode.TRANSPARENT,
-            opacity = 0.42f,
-        )
+        AssetBundle.load(WATER_RIPPLE_BUNDLE, LoadType.FROM_ASSETS).let { bundle ->
+            waterAssetBundle = bundle
+            sceneResource(
+                ShaderGraphMaterial.loadFromAssetBundle(bundle, WATER_RIPPLE_MATERIAL_PATH)
+            )
+        }
     }
     private val eyeMaterial by lazy {
-        pbr(Color4(0.02f, 0.02f, 0.03f, 1f), roughness = 0.15f)
+        sceneResource(pbr(Color4(0.02f, 0.02f, 0.03f, 1f), roughness = 0.15f))
     }
-    private val physicsMaterial by lazy { PhysicsMaterialResource() }
+    private val physicsMaterial by lazy { sceneResource(PhysicsMaterialResource()) }
     private val rockPhysicsMaterial by lazy {
-        PhysicsMaterialResource(
-            staticFriction = 0.92f,
-            dynamicFriction = 0.72f,
-            restitution = ROCK_RESTITUTION,
+        sceneResource(
+            PhysicsMaterialResource(
+                staticFriction = 0.92f,
+                dynamicFriction = 0.72f,
+                restitution = ROCK_RESTITUTION,
+            )
         )
     }
 
@@ -174,8 +200,12 @@ class AquariumScene(private val windowSize: Float) {
         root = tank
 
         buildEnclosure(tank)
-        buildDecor(tank)
-        buildFish(tank)
+        if (restoredSnapshot == null) {
+            buildDecor(tank)
+            buildFish(tank)
+        } else {
+            restorePersistentScene(tank, restoredSnapshot)
+        }
         buildBubbles(tank)
         buildCatalog(tank)
         buildTrash(tank)
@@ -222,8 +252,19 @@ class AquariumScene(private val windowSize: Float) {
         findCatalogControl(hit) != null ||
             findAncestorWithPoop(hit) != null ||
             findAncestorWithBubble(hit) != null ||
-            findAncestorWithFishLife(hit) != null ||
-            findAncestorWithWaterRipple(hit) != null
+            findAncestorWithFishLife(hit) != null
+
+    fun isWaterSurface(hit: Entity): Boolean = findAncestorWithWaterRipple(hit) != null
+
+    fun waterLocalPosition(viewPosition: Vector3): Vector3? =
+        waterSurface?.convertPositionFrom(viewPosition, null)
+
+    fun addWaterRipple(localPosition: Vector3, strength: Float = 1f) {
+        waterSurface
+            ?.components
+            ?.get(WaterRippleComponent::class.java)
+            ?.addRipple(localPosition.x, localPosition.z, strength)
+    }
 
     fun beginDrag(hit: Entity?, initialDelta: Vector3 = Vector3.ZERO): Entity? {
         if (dragSessions.size >= MAX_CONCURRENT_DRAGS) return null
@@ -300,8 +341,8 @@ class AquariumScene(private val windowSize: Float) {
         emitUiState()
     }
 
-    /** Taps ripple water, select fish, pop bubbles, or collect poop. */
-    fun onTapped(hit: Entity?, viewPosition: Vector3? = null) {
+    /** Taps select fish, pop bubbles, or collect poop. */
+    fun onTapped(hit: Entity?) {
         findCatalogControl(hit)?.let { control ->
             handleCatalogControl(control)
             return
@@ -316,18 +357,6 @@ class AquariumScene(private val windowSize: Float) {
             popBubble(bubble)
             return
         }
-        val water = findAncestorWithWaterRipple(hit)
-        if (water != null) {
-            viewPosition?.let { position ->
-                val localPosition = water.convertPositionFrom(position, null)
-                water.components[WaterRippleComponent::class.java]?.addRipple(
-                    localPosition.x,
-                    localPosition.z,
-                )
-            }
-            return
-        }
-
         val fish = findAncestorWithFishLife(hit) ?: return
         if (selectedFish === fish) {
             clearFishSelection()
@@ -350,7 +379,7 @@ class AquariumScene(private val windowSize: Float) {
     }
 
     fun feedSelectedFish() {
-        val fish = selectedFish ?: return
+        val fish = selectedFish?.takeIf { it.valid && it in fishEntities } ?: return
         val life = fish.components[FishLifeComponent::class.java] ?: return
         life.hunger = (life.hunger - FEEDING_AMOUNT).coerceAtLeast(0f)
         life.digestion += 1
@@ -360,7 +389,8 @@ class AquariumScene(private val windowSize: Float) {
     }
 
     fun renameSelectedFish(name: String) {
-        val life = selectedFish?.components?.get(FishLifeComponent::class.java) ?: return
+        val fish = selectedFish?.takeIf { it.valid && it in fishEntities } ?: return
+        val life = fish.components[FishLifeComponent::class.java] ?: return
         life.displayName = name.take(MAX_FISH_NAME_LENGTH)
         selectedStatsRemaining = STATS_VISIBLE_SECONDS
         emitUiState()
@@ -401,7 +431,7 @@ class AquariumScene(private val windowSize: Float) {
         val follow = anchor.components[FishStatsFollowComponent::class.java] ?: return
         statsAttachment = attachment
         val fish = selectedFish
-        if (fish == null || fish !in fishEntities) {
+        if (fish == null || !fish.valid || fish !in fishEntities) {
             follow.target = null
             attachment.enabled = false
             return
@@ -428,6 +458,33 @@ class AquariumScene(private val windowSize: Float) {
         }
     }
 
+    /** Captures only durable scene state; transient effects and interaction state are excluded. */
+    fun snapshot(): AquariumSceneSnapshot? {
+        val tank = root?.takeIf(Entity::valid) ?: return null
+        val elements =
+            tank.getChildren()
+                .mapNotNull { entity -> snapshotElement(entity) }
+                .sortedBy(PersistedSceneElement::instanceId)
+        val persistedPoop =
+            poopEntities.mapNotNull { entity ->
+                val position =
+                    entity.components[TransformComponent::class.java]?.position
+                        ?: return@mapNotNull null
+                val collectible =
+                    entity.components[PoopComponent::class.java] ?: return@mapNotNull null
+                PersistedPoop(position, collectible.coinValue)
+            }
+        return AquariumSceneSnapshot(
+            coins = coins,
+            nextInstanceId = nextInstanceId,
+            fishCounter = fishCounter,
+            catalogScrollPosition = catalogScrollPosition,
+            catalogExpanded = catalogExpanded,
+            elements = elements,
+            poop = persistedPoop,
+        )
+    }
+
     fun dispose() {
         val tank = root ?: return
         statsAttachment?.apply {
@@ -445,8 +502,121 @@ class AquariumScene(private val windowSize: Float) {
         catalogItemEntities.clear()
         catalogItemsRoot = null
         trashLidPivot = null
+        waterSurface = null
         tank.removeFromParent()
         tank.destroy(true)
+        sceneResources.asReversed().forEach { resource ->
+            if (resource.valid) resource.close()
+        }
+        sceneResources.clear()
+        waterAssetBundle?.close()
+        waterAssetBundle = null
+    }
+
+    private fun snapshotElement(entity: Entity): PersistedSceneElement? {
+        if (!entity.valid) return null
+        val instance =
+            entity.components[SceneElementComponent::class.java] ?: return null
+        val transform = entity.components[TransformComponent::class.java] ?: return null
+        val life = entity.components[FishLifeComponent::class.java]
+        val boid = entity.components[BoidComponent::class.java]
+        val kind =
+            when {
+                life != null && boid != null -> PersistedElementKind.FISH
+                instance.catalogId.startsWith("rock-") -> PersistedElementKind.ROCK
+                instance.catalogId.startsWith("plant-") -> PersistedElementKind.PLANT
+                else -> return null
+            }
+        val fish =
+            if (kind == PersistedElementKind.FISH) {
+                val spec = instance.fishSpec ?: return null
+                PersistedFishState(
+                    spec = spec,
+                    displayName = life?.displayName ?: return null,
+                    hunger = life.hunger,
+                    digestion = life.digestion,
+                    secondsUntilPoop = life.secondsUntilPoop,
+                    velocity = boid?.velocity ?: return null,
+                    boidElapsed = boid.elapsed,
+                    previousYaw = boid.previousYaw,
+                )
+            } else {
+                null
+            }
+        return PersistedSceneElement(
+            instanceId = instance.instanceId,
+            catalogId = instance.catalogId,
+            kind = kind,
+            scale = instance.scale,
+            position = transform.position,
+            rotation = transform.eulerAngles,
+            fish = fish,
+        )
+    }
+
+    private fun restorePersistentScene(tank: Entity, snapshot: AquariumSceneSnapshot) {
+        coins = snapshot.coins.coerceAtLeast(0)
+        val maximumScroll =
+            (AquariumCatalog.items.size - CATALOG_VISIBLE_ITEMS).coerceAtLeast(0).toFloat()
+        catalogScrollPosition = snapshot.catalogScrollPosition.coerceIn(0f, maximumScroll)
+        catalogExpanded = snapshot.catalogExpanded
+
+        snapshot.elements.sortedBy(PersistedSceneElement::instanceId).forEach { persisted ->
+            val entity =
+                when (persisted.kind) {
+                    PersistedElementKind.ROCK ->
+                        spawnRock(
+                            tank = tank,
+                            requestedPosition = persisted.position,
+                            scale = persisted.scale,
+                            catalogId = persisted.catalogId,
+                            instanceId = persisted.instanceId,
+                            positionIsCenter = true,
+                        )
+                    PersistedElementKind.PLANT ->
+                        spawnPlant(
+                            tank = tank,
+                            requestedPosition = persisted.position,
+                            scale = persisted.scale,
+                            catalogId = persisted.catalogId,
+                            instanceId = persisted.instanceId,
+                            positionIsCenter = true,
+                        )
+                    PersistedElementKind.FISH -> {
+                        val fish = persisted.fish ?: return@forEach
+                        spawnFish(
+                            tank = tank,
+                            spec = fish.spec,
+                            requestedPosition = persisted.position,
+                            catalogId = persisted.catalogId,
+                            instanceId = persisted.instanceId,
+                        ).also { restored ->
+                            restored.components[FishLifeComponent::class.java]?.apply {
+                                displayName = fish.displayName.take(MAX_FISH_NAME_LENGTH)
+                                hunger = fish.hunger.coerceIn(0f, 100f)
+                                digestion = fish.digestion.coerceAtLeast(0)
+                                secondsUntilPoop = fish.secondsUntilPoop.coerceAtLeast(0f)
+                            }
+                            restored.components[BoidComponent::class.java]?.apply {
+                                velocity = fish.velocity
+                                elapsed = fish.boidElapsed.coerceAtLeast(0f)
+                                previousYaw = fish.previousYaw
+                                smoothedPitch = persisted.rotation.pitch
+                                smoothedRoll = persisted.rotation.roll
+                            }
+                        }
+                    }
+                }
+            entity.components[TransformComponent::class.java]?.apply {
+                setPosition(persisted.position)
+                setEulerAngles(persisted.rotation)
+            }
+        }
+        snapshot.poop.forEach { persisted ->
+            spawnPoopAt(tank, persisted.position, persisted.coinValue)
+        }
+        nextInstanceId = maxOf(nextInstanceId, snapshot.nextInstanceId)
+        fishCounter = maxOf(fishCounter, snapshot.fishCounter)
     }
 
     private fun buildEnclosure(tank: Entity) {
@@ -480,13 +650,14 @@ class AquariumScene(private val windowSize: Float) {
         )
         water.components[WaterRippleComponent::class.java] =
             WaterRippleComponent(
-                mesh = waterMesh,
+                material = waterMaterial,
                 width = waterWidth,
                 depth = waterDepth,
             )
         water.components[InteractableComponent::class.java] = InteractableComponent()
         water.components[CollisionComponent::class.java] =
             interactionCollision(ShapeResource.createBox(Vector3(waterWidth, t, waterDepth)))
+        waterSurface = water
 
         for (x in listOf(-halfWidth, halfWidth)) {
             for (z in listOf(-halfDepth, halfDepth)) {
@@ -515,12 +686,6 @@ class AquariumScene(private val windowSize: Float) {
             tank,
             "physics-floor",
             Vector3(0f, sandTop - wallThickness / 2f, 0f),
-            Vector3(interiorWidth, wallThickness, interiorDepth),
-        )
-        addStaticCollider(
-            tank,
-            "physics-ceiling",
-            Vector3(0f, halfHeight + wallThickness / 2f, 0f),
             Vector3(interiorWidth, wallThickness, interiorDepth),
         )
         for (direction in listOf(-1f, 1f)) {
@@ -599,7 +764,11 @@ class AquariumScene(private val windowSize: Float) {
                     0f,
                     (CATALOG_FRONT_Z - 0.04f) * windowSize,
                 ),
-                Vector3(windowSize * 0.18f, windowSize * 0.68f, windowSize * 0.025f),
+                Vector3(
+                    windowSize * CATALOG_BACK_WIDTH,
+                    windowSize * CATALOG_BACK_HALF_HEIGHT * 2f,
+                    windowSize * CATALOG_BACK_DEPTH,
+                ),
             )
         catalogBack.components[CatalogSwipeComponent::class.java] = CatalogSwipeComponent()
         catalogBack.components[InteractableComponent::class.java] = InteractableComponent()
@@ -607,9 +776,14 @@ class AquariumScene(private val windowSize: Float) {
         catalogBack.components[CollisionComponent::class.java] =
             interactionCollision(
                 ShapeResource.createBox(
-                    Vector3(windowSize * 0.18f, windowSize * 0.68f, windowSize * 0.025f)
+                    Vector3(
+                        windowSize * CATALOG_BACK_WIDTH,
+                        windowSize * CATALOG_BACK_HALF_HEIGHT * 2f,
+                        windowSize * CATALOG_BACK_DEPTH,
+                    )
                 )
             )
+        buildCatalogClipGuards(shelf)
         createCatalogControl(
             tank,
             CatalogControlAction.TOGGLE,
@@ -618,9 +792,39 @@ class AquariumScene(private val windowSize: Float) {
                 windowSize * 0.305f,
                 CATALOG_FRONT_Z * windowSize,
             ),
-            EulerAngles(0f, 0f, 90f),
+            EulerAngles(0f, 0f, if (catalogExpanded) 90f else -90f),
         )
         buildCatalogItems()
+        shelf.enabled = catalogExpanded
+    }
+
+    /** Opaque foreground rails make the catalog backing act as a vertical crop viewport. */
+    private fun buildCatalogClipGuards(shelf: Entity) {
+        listOf(-1f, 1f).forEach { direction ->
+            val size =
+                Vector3(
+                    windowSize * CATALOG_BACK_WIDTH,
+                    windowSize * CATALOG_CLIP_GUARD_HEIGHT,
+                    windowSize * CATALOG_CLIP_GUARD_DEPTH,
+                )
+            val guard =
+                addMesh(
+                    shelf,
+                    "catalog-clip-${if (direction > 0f) "top" else "bottom"}",
+                    boxMesh,
+                    catalogClipMaterial,
+                    Vector3(
+                        CATALOG_CENTER_X * windowSize,
+                        direction * CATALOG_CLIP_GUARD_CENTER_Y * windowSize,
+                        CATALOG_CLIP_GUARD_CENTER_Z * windowSize,
+                    ),
+                    size,
+                )
+            guard.components[CatalogSwipeComponent::class.java] = CatalogSwipeComponent()
+            guard.components[InteractableComponent::class.java] = InteractableComponent()
+            guard.components[CollisionComponent::class.java] =
+                interactionCollision(ShapeResource.createBox(size))
+        }
     }
 
     private fun buildCatalogItems() {
@@ -660,14 +864,17 @@ class AquariumScene(private val windowSize: Float) {
 
     private fun updateCatalogItemPositions() {
         catalogItemEntities.forEachIndexed { index, entity ->
-            val y =
-                (CATALOG_FIRST_ITEM_Y -
-                        (index - catalogScrollPosition) * CATALOG_ITEM_SPACING) *
-                    windowSize
+            val yRatio =
+                CATALOG_FIRST_ITEM_Y -
+                    (index - catalogScrollPosition) * CATALOG_ITEM_SPACING
+            val y = yRatio * windowSize
             entity.components[TransformComponent::class.java]?.setPosition(
                 Vector3(CATALOG_CENTER_X * windowSize, y, CATALOG_FRONT_Z * windowSize)
             )
-            entity.enabled = abs(y) <= CATALOG_PARTIAL_VISIBILITY_Y * windowSize
+            val fullyInsideBacking =
+                yRatio + CATALOG_ITEM_TOP_EXTENT <= CATALOG_BACK_HALF_HEIGHT &&
+                    yRatio - CATALOG_ITEM_BOTTOM_EXTENT >= -CATALOG_BACK_HALF_HEIGHT
+            entity.enabled = fullyInsideBacking
         }
     }
 
@@ -778,7 +985,7 @@ class AquariumScene(private val windowSize: Float) {
         val collisionShape =
             when (item.kind) {
                 CatalogItemKind.ROCK -> {
-                    val radius = windowSize * 0.034f * item.scale
+                    val radius = rockRadius(item.scale)
                     val visualMaterial =
                         if (translucent) {
                             pbr(
@@ -801,8 +1008,8 @@ class AquariumScene(private val windowSize: Float) {
                     ShapeResource.createSphere(radius * 1.3f)
                 }
                 CatalogItemKind.PLANT -> {
-                    val height = windowSize * 0.095f * item.scale
-                    val radius = windowSize * 0.015f
+                    val height = plantHeight(item.scale)
+                    val radius = plantRadius(item.scale)
                     val visualMaterial =
                         if (translucent) {
                             pbr(
@@ -826,7 +1033,7 @@ class AquariumScene(private val windowSize: Float) {
                 }
                 CatalogItemKind.FISH -> {
                     val spec = item.fishSpec ?: AquariumConfig.FISH.first()
-                    val length = windowSize * 0.083f * spec.size
+                    val length = windowSize * AquariumConfig.FISH_LENGTH_RATIO * spec.size
                     val blending =
                         if (translucent) BlendingMode.TRANSPARENT else BlendingMode.OPAQUE
                     addFishGeometry(
@@ -962,7 +1169,7 @@ class AquariumScene(private val windowSize: Float) {
         val tank = root ?: return
         when (item.kind) {
             CatalogItemKind.ROCK -> {
-                val halfHeight = windowSize * 0.045f * item.scale * 0.8f
+                val halfHeight = rockRadius(item.scale) * 0.8f
                 spawnRock(
                     tank,
                     Vector3(position.x, position.y - halfHeight, position.z),
@@ -971,7 +1178,7 @@ class AquariumScene(private val windowSize: Float) {
                 )
             }
             CatalogItemKind.PLANT -> {
-                val halfHeight = windowSize * 0.14f * item.scale / 2f
+                val halfHeight = plantHeight(item.scale) / 2f
                 spawnPlant(
                     tank,
                     Vector3(position.x, position.y - halfHeight, position.z),
@@ -1005,8 +1212,10 @@ class AquariumScene(private val windowSize: Float) {
         requestedPosition: Vector3,
         scale: Float,
         catalogId: String,
+        instanceId: Long? = null,
+        positionIsCenter: Boolean = false,
     ): Entity {
-        val radius = windowSize * 0.045f * scale
+        val radius = rockRadius(scale)
         val halfExtents = Vector3(radius * 1.3f, radius * 0.8f, radius)
         val bounds = movableBounds(halfExtents)
         val rock = newEntity("rock-${nextInstanceId}")
@@ -1014,7 +1223,7 @@ class AquariumScene(private val windowSize: Float) {
             clamp(
                 Vector3(
                     requestedPosition.x,
-                    requestedPosition.y + halfExtents.y,
+                    requestedPosition.y + if (positionIsCenter) 0f else halfExtents.y,
                     requestedPosition.z,
                 ),
                 bounds,
@@ -1033,8 +1242,14 @@ class AquariumScene(private val windowSize: Float) {
             ShapeResource.createSphere(radius * ROCK_COLLIDER_RADIUS_RATIO),
             bounds,
             catalogId,
+            scale,
+            instanceId,
             physical = true,
         )
+        rock.components[BoidObstacleComponent::class.java] =
+            BoidObstacleComponent(radius = halfExtents.x)
+        rock.components[RemoveOutsideWindowComponent::class.java] =
+            removeOutsideWindowComponent(halfExtents)
         val mass = ROCK_WEIGHT * scale
         val inertia = (mass * radius * radius * 0.4f).coerceAtLeast(0.0001f)
         rock.components[RigidBodyComponent::class.java] =
@@ -1056,9 +1271,11 @@ class AquariumScene(private val windowSize: Float) {
         scale: Float,
         catalogId: String,
         tilt: Float = 0f,
+        instanceId: Long? = null,
+        positionIsCenter: Boolean = false,
     ): Entity {
-        val height = windowSize * 0.14f * scale
-        val radius = windowSize * 0.016f * (0.9f + scale * 0.1f)
+        val height = plantHeight(scale)
+        val radius = plantRadius(scale)
         val halfExtents = Vector3(radius, height / 2f, radius)
         val bounds = movableBounds(halfExtents)
         val plant =
@@ -1070,7 +1287,7 @@ class AquariumScene(private val windowSize: Float) {
                 clamp(
                     Vector3(
                         requestedPosition.x,
-                        requestedPosition.y + halfExtents.y,
+                        requestedPosition.y + if (positionIsCenter) 0f else halfExtents.y,
                         requestedPosition.z,
                     ),
                     bounds,
@@ -1083,7 +1300,17 @@ class AquariumScene(private val windowSize: Float) {
             ShapeResource.createBox(Vector3(radius * 2f, height, radius * 2f)),
             bounds,
             catalogId,
+            scale,
+            instanceId,
         )
+        val avoidanceRadius = radius + height * PLANT_TILT_CLEARANCE_RATIO
+        plant.components[BoidObstacleComponent::class.java] =
+            BoidObstacleComponent(
+                radius = avoidanceRadius,
+                halfHeight = (height / 2f - avoidanceRadius).coerceAtLeast(0f),
+            )
+        plant.components[RemoveOutsideWindowComponent::class.java] =
+            removeOutsideWindowComponent(halfExtents)
         plant.components[SinkComponent::class.java] =
             SinkComponent(
                 bottomY = bounds.min.y,
@@ -1098,6 +1325,7 @@ class AquariumScene(private val windowSize: Float) {
         spec: FishSpec,
         requestedPosition: Vector3? = null,
         catalogId: String = "fish-${spec.id}",
+        instanceId: Long? = null,
     ): Entity {
         val length = windowSize * AquariumConfig.FISH_LENGTH_RATIO * spec.size
         val bodyMaterial = pbr(spec.bodyColor, roughness = 0.42f)
@@ -1126,14 +1354,20 @@ class AquariumScene(private val windowSize: Float) {
                     (Random.nextFloat() - 0.5f) * bounds.max.z * 1.2f,
                 )
         val heading = Random.nextFloat() * TWO_PI
+        val initialVelocity =
+            Vector3(cos(heading), 0f, sin(heading)) * (maxSpeed * 0.7f)
+        val initialYaw = atan2(-initialVelocity.z, initialVelocity.x) * RAD_TO_DEG
         val ordinal = ++fishCounter
-        val instanceId = nextInstanceId++
+        val resolvedInstanceId = claimInstanceId(instanceId)
 
         val fish = newEntity("fish-${spec.id}-$ordinal")
-        fish.components[TransformComponent::class.java]!!.setPosition(spawn)
+        fish.components[TransformComponent::class.java]!!.apply {
+            setPosition(spawn)
+            setEulerAngles(EulerAngles(0f, initialYaw, 0f))
+        }
         fish.components[BoidComponent::class.java] =
             BoidComponent(
-                velocity = Vector3(cos(heading), 0f, sin(heading)) * (maxSpeed * 0.7f),
+                velocity = initialVelocity,
                 maxSpeed = maxSpeed,
                 minSpeed = maxSpeed * 0.45f,
                 maxForce = maxSpeed * 2.6f,
@@ -1144,7 +1378,7 @@ class AquariumScene(private val windowSize: Float) {
                 bodyLength = length,
                 wanderPhase = spec.wanderPhase,
                 verticalPhase = spec.verticalPhase,
-            )
+            ).also { it.previousYaw = initialYaw }
         fish.components[FishLifeComponent::class.java] =
             FishLifeComponent(
                 displayName = "${speciesName(spec)} $ordinal",
@@ -1152,7 +1386,7 @@ class AquariumScene(private val windowSize: Float) {
                 secondsUntilPoop = 10f + Random.nextFloat() * 10f,
             )
         fish.components[SceneElementComponent::class.java] =
-            SceneElementComponent(instanceId, catalogId)
+            SceneElementComponent(resolvedInstanceId, catalogId, spec.size, spec)
         fish.components[InteractableComponent::class.java] = InteractableComponent()
         fish.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         fish.components[MovableComponent::class.java] = MovableComponent(bounds.min, bounds.max)
@@ -1251,6 +1485,11 @@ class AquariumScene(private val windowSize: Float) {
                 (fishPosition.y - windowSize * 0.025f).coerceAtLeast(sandTop + radius),
                 fishPosition.z,
             )
+        spawnPoopAt(tank, position)
+    }
+
+    private fun spawnPoopAt(tank: Entity, position: Vector3, coinValue: Int = 1) {
+        val radius = windowSize * 0.010f
         val poop =
             addMesh(
                 tank,
@@ -1260,7 +1499,7 @@ class AquariumScene(private val windowSize: Float) {
                 position,
                 Vector3(radius * 1.1f, radius * 0.75f, radius),
             )
-        poop.components[PoopComponent::class.java] = PoopComponent()
+        poop.components[PoopComponent::class.java] = PoopComponent(coinValue.coerceAtLeast(0))
         poop.components[InteractableComponent::class.java] = InteractableComponent()
         poop.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         poop.components[CollisionComponent::class.java] =
@@ -1279,15 +1518,55 @@ class AquariumScene(private val windowSize: Float) {
         collisionShape: ShapeResource,
         bounds: Bounds,
         catalogId: String,
+        scale: Float,
+        instanceId: Long? = null,
         physical: Boolean = false,
     ) {
         entity.components[SceneElementComponent::class.java] =
-            SceneElementComponent(nextInstanceId++, catalogId)
+            SceneElementComponent(claimInstanceId(instanceId), catalogId, scale)
         entity.components[InteractableComponent::class.java] = InteractableComponent()
         entity.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         entity.components[MovableComponent::class.java] = MovableComponent(bounds.min, bounds.max)
         entity.components[CollisionComponent::class.java] =
             if (physical) physicsCollision(collisionShape) else interactionCollision(collisionShape)
+    }
+
+    private fun claimInstanceId(requested: Long?): Long {
+        val instanceId = requested ?: nextInstanceId
+        nextInstanceId = maxOf(nextInstanceId, instanceId + 1)
+        return instanceId
+    }
+
+    private fun rockRadius(scale: Float): Float = windowSize * ROCK_RADIUS_RATIO * scale
+
+    private fun plantHeight(scale: Float): Float = windowSize * PLANT_HEIGHT_RATIO * scale
+
+    private fun plantRadius(scale: Float): Float =
+        windowSize * PLANT_RADIUS_RATIO * (0.9f + scale * 0.1f)
+
+    /** Bounds are expanded by the model extents so cleanup happens only once it is fully hidden. */
+    private fun removeOutsideWindowComponent(halfExtents: Vector3): RemoveOutsideWindowComponent {
+        val containerHalfWidth =
+            windowSize * AQUARIUM_CONTAINER_WIDTH_DP / AQUARIUM_WINDOW_DP / 2f
+        val containerHalfHeight =
+            windowSize * AQUARIUM_CONTAINER_HEIGHT_DP / AQUARIUM_WINDOW_DP / 2f
+        val containerHalfDepth =
+            windowSize * AQUARIUM_CONTAINER_DEPTH_DP / AQUARIUM_WINDOW_DP / 2f
+        val rootCenterY = windowSize * AquariumConfig.TANK_CENTER_Y
+        return RemoveOutsideWindowComponent(
+            centerBoundsMin =
+                Vector3(
+                    -containerHalfWidth - halfExtents.x,
+                    -containerHalfHeight - rootCenterY - halfExtents.y,
+                    -containerHalfDepth - halfExtents.z,
+                ),
+            centerBoundsMax =
+                Vector3(
+                    containerHalfWidth + halfExtents.x,
+                    containerHalfHeight - rootCenterY + halfExtents.y,
+                    containerHalfDepth + halfExtents.z,
+                ),
+        )
     }
 
     private fun restoreAfterDrag(entity: Entity, momentum: Vector3 = Vector3.ZERO) {
@@ -1334,6 +1613,7 @@ class AquariumScene(private val windowSize: Float) {
         val openAmount =
             dragSessions.values
                 .filterIsInstance<MovableDrag>()
+                .filter { session -> session.entity.valid }
                 .mapNotNull { session ->
                     session.entity.components[TransformComponent::class.java]?.position
                 }
@@ -1368,6 +1648,8 @@ class AquariumScene(private val windowSize: Float) {
                 windowSize * TRASH_DELETE_HALF_HEIGHT
 
     private fun deleteSceneElement(entity: Entity) {
+        if (!entity.valid) return
+        dragSessions.remove(entity)
         statsAttachment?.takeIf { it.getParent() === entity }?.removeFromParent()
         if (selectedFish === entity) {
             clearFishSelection()
@@ -1386,6 +1668,7 @@ class AquariumScene(private val windowSize: Float) {
     }
 
     private fun collectPoop(poop: Entity) {
+        if (!poop.valid) return
         val collectible = poop.components[PoopComponent::class.java] ?: return
         if (!startPopAnimation(poop)) return
         coins += collectible.coinValue
@@ -1394,10 +1677,12 @@ class AquariumScene(private val windowSize: Float) {
     }
 
     private fun popBubble(bubble: Entity) {
+        if (!bubble.valid) return
         startPopAnimation(bubble)
     }
 
     private fun startPopAnimation(entity: Entity): Boolean {
+        if (!entity.valid) return false
         if (entity.components[PopAnimationComponent::class.java] != null) return false
         val transform = entity.components[TransformComponent::class.java] ?: return false
         entity.components[PopAnimationComponent::class.java] =
@@ -1408,7 +1693,7 @@ class AquariumScene(private val windowSize: Float) {
     private fun emitUiState() {
         val selected = selectedFish
         val stats =
-            if (selected != null && selected in fishEntities) {
+            if (selected != null && selected.valid && selected in fishEntities) {
                 val life = selected.components[FishLifeComponent::class.java]
                 val instance = selected.components[SceneElementComponent::class.java]
                 if (life != null && instance != null) {
@@ -1435,12 +1720,9 @@ class AquariumScene(private val windowSize: Float) {
     }
 
     private fun findMovableRoot(hit: Entity?): Entity? {
-        var current = hit
-        while (current != null) {
-            if (current.components[MovableComponent::class.java] != null) return current
-            current = current.getParent()
+        return findAncestor(hit) { entity ->
+            entity.components[MovableComponent::class.java] != null
         }
-        return null
     }
 
     private fun findDragKey(hit: Entity?): Entity? =
@@ -1449,66 +1731,60 @@ class AquariumScene(private val windowSize: Float) {
             ?: findMovableRoot(hit)?.takeIf(dragSessions::containsKey)
 
     private fun findCatalogPreviewRoot(hit: Entity?): Entity? {
-        var current = hit
-        while (current != null) {
-            if (current.components[CatalogPreviewComponent::class.java] != null) return current
-            current = current.getParent()
+        return findAncestor(hit) { entity ->
+            entity.components[CatalogPreviewComponent::class.java] != null
         }
-        return null
     }
 
     private fun findCatalogSwipeTarget(hit: Entity?): Entity? {
-        var current = hit
-        while (current != null) {
-            if (current.components[CatalogSwipeComponent::class.java] != null) return current
-            current = current.getParent()
+        return findAncestor(hit) { entity ->
+            entity.components[CatalogSwipeComponent::class.java] != null
         }
-        return null
     }
 
     private fun findCatalogControl(hit: Entity?): Entity? {
-        var current = hit
-        while (current != null) {
-            if (current.components[CatalogControlComponent::class.java] != null) return current
-            current = current.getParent()
+        return findAncestor(hit) { entity ->
+            entity.components[CatalogControlComponent::class.java] != null
         }
-        return null
     }
 
     private fun findAncestorWithFishLife(hit: Entity?): Entity? {
-        var current = hit
-        while (current != null) {
-            if (current.components[FishLifeComponent::class.java] != null) return current
-            current = current.getParent()
+        return findAncestor(hit) { entity ->
+            entity.components[FishLifeComponent::class.java] != null
         }
-        return null
     }
 
     private fun findAncestorWithPoop(hit: Entity?): Entity? {
-        var current = hit
-        while (current != null) {
-            if (current.components[PoopComponent::class.java] != null) return current
-            current = current.getParent()
+        return findAncestor(hit) { entity ->
+            entity.components[PoopComponent::class.java] != null
         }
-        return null
     }
 
     private fun findAncestorWithBubble(hit: Entity?): Entity? {
+        return findAncestor(hit) { entity ->
+            entity.components[BubbleComponent::class.java] != null
+        }
+    }
+
+    private fun findAncestorWithWaterRipple(hit: Entity?): Entity? {
+        return findAncestor(hit) { entity ->
+            entity.components[WaterRippleComponent::class.java] != null
+        }
+    }
+
+    private inline fun findAncestor(hit: Entity?, matches: (Entity) -> Boolean): Entity? {
         var current = hit
-        while (current != null) {
-            if (current.components[BubbleComponent::class.java] != null) return current
+        while (current != null && current.valid) {
+            if (matches(current)) return current
             current = current.getParent()
         }
         return null
     }
 
-    private fun findAncestorWithWaterRipple(hit: Entity?): Entity? {
-        var current = hit
-        while (current != null) {
-            if (current.components[WaterRippleComponent::class.java] != null) return current
-            current = current.getParent()
-        }
-        return null
+    private fun <T : Resource> sceneResource(resource: T): T {
+        resource.toGlobal()
+        sceneResources += resource
+        return resource
     }
 
     private fun movableBounds(halfExtents: Vector3): Bounds =
@@ -1664,9 +1940,18 @@ class AquariumScene(private val windowSize: Float) {
         const val CATALOG_CENTER_X = -0.55f
         const val CATALOG_FRONT_Z = 0.39f
         const val CATALOG_DRAG_OPACITY = 0.60f
-        const val CATALOG_FIRST_ITEM_Y = 0.235f
+        const val CATALOG_FIRST_ITEM_Y = 0.26f
         const val CATALOG_ITEM_SPACING = 0.13f
-        const val CATALOG_PARTIAL_VISIBILITY_Y = 0.355f
+        const val CATALOG_BACK_WIDTH = 0.18f
+        const val CATALOG_BACK_HALF_HEIGHT = 0.34f
+        const val CATALOG_BACK_DEPTH = 0.025f
+        const val CATALOG_ITEM_TOP_EXTENT = 0.072f
+        const val CATALOG_ITEM_BOTTOM_EXTENT = 0.070f
+        const val CATALOG_CLIP_GUARD_HEIGHT = 0.035f
+        const val CATALOG_CLIP_GUARD_DEPTH = 0.12f
+        const val CATALOG_CLIP_GUARD_CENTER_Y =
+            CATALOG_BACK_HALF_HEIGHT - CATALOG_CLIP_GUARD_HEIGHT * 0.5f
+        const val CATALOG_CLIP_GUARD_CENTER_Z = CATALOG_FRONT_Z + 0.02f
         const val CATALOG_DRAG_INTENT_THRESHOLD = 0.012f
         const val CATALOG_SWIPE_DIRECTION_BIAS = 1.15f
         const val DRAG_PREVIEW_DISTANCE_BIAS = 0.80f
@@ -1684,9 +1969,17 @@ class AquariumScene(private val windowSize: Float) {
         const val ROCK_LINEAR_DAMPING = 2.4f
         const val ROCK_ANGULAR_DAMPING = 2.0f
         const val UNIFORM_SCALE_EPSILON = 0.0001f
+        const val WATER_RIPPLE_BUNDLE = "water_ripple.bundle"
+        const val WATER_RIPPLE_MATERIAL_PATH = "WaterRipple/Material"
+        const val WATER_RIPPLE_STROKE_SPACING_RATIO = 0.04f
         const val ROCK_WEIGHT = 2.4f
         const val PLANT_WEIGHT = 0.65f
         const val POOP_WEIGHT = 1.0f
+        const val ROCK_RADIUS_RATIO = 0.045f
+        const val PLANT_HEIGHT_RATIO = 0.14f
+        const val PLANT_RADIUS_RATIO = 0.016f
+        const val PLANT_TILT_CLEARANCE_RATIO = 0.06f
+        const val RAD_TO_DEG = 57.29578f
 
         val BUBBLES =
             listOf(

@@ -42,11 +42,13 @@ import com.pico.spatial.sample.aquarium.ecs.BoidSystem
 import com.pico.spatial.sample.aquarium.ecs.BubbleSystem
 import com.pico.spatial.sample.aquarium.ecs.FishStatsFollowSystem
 import com.pico.spatial.sample.aquarium.ecs.PopAnimationSystem
+import com.pico.spatial.sample.aquarium.ecs.RemoveOutsideWindowSystem
 import com.pico.spatial.sample.aquarium.ecs.SinkSystem
 import com.pico.spatial.sample.aquarium.ecs.TailWagSystem
 import com.pico.spatial.sample.aquarium.ecs.WaterRippleSystem
 import com.pico.spatial.sample.aquarium.scene.AQUARIUM_WINDOW_DP
 import com.pico.spatial.sample.aquarium.scene.AquariumScene
+import com.pico.spatial.sample.aquarium.scene.AquariumSceneStore
 import com.pico.spatial.sample.aquarium.scene.AquariumUiState
 import com.pico.spatial.sample.aquarium.scene.FishStatsUi
 import com.pico.spatial.ui.design.LinearProgressIndicator
@@ -61,9 +63,16 @@ import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
 import com.pico.spatial.ui.platform.LengthUnit
 import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
 import kotlinx.coroutines.delay
+import kotlin.math.ceil
+import kotlin.math.sqrt
 
 private const val STATS_PANEL_ID = "aquarium-fish-stats"
 private const val DRAG_START_DISTANCE_METERS = 0.004f
+private const val MAX_WATER_POINTERS = 2
+private const val MAX_RIPPLES_PER_POINTER_EVENT = 8
+private const val WATER_TOUCH_RIPPLE_STRENGTH = 1f
+private const val WATER_STROKE_RIPPLE_STRENGTH = 0.68f
+private const val PERSISTENCE_CHECKPOINT_SECONDS = 5
 
 private data class PointerDragState(
     val hit: Entity,
@@ -72,7 +81,15 @@ private data class PointerDragState(
     var sessionKey: Entity? = null,
 )
 
+private data class WaterPointerState(var lastEmissionPosition: Vector3)
+
 private fun Vector3.lengthSquared(): Float = x * x + y * y + z * z
+
+private fun Vector3.horizontalDistanceTo(other: Vector3): Float {
+    val dx = other.x - x
+    val dz = other.z - z
+    return sqrt(dx * dx + dz * dz)
+}
 
 /** The 3D aquarium, its 3D inventory shelf, trash target, and fish status attachment. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -84,10 +101,15 @@ fun AquariumVolume(modifier: Modifier = Modifier, uniformScale: Float = 1f) {
     val windowSizeMeters = remember(converter) {
         converter.dpToLength(AQUARIUM_WINDOW_DP.dp, LengthUnit.Meters)
     }
-    val scene = remember(windowSizeMeters) { AquariumScene(windowSizeMeters) }
+    val sceneStore = remember(context) { AquariumSceneStore(context) }
+    val scene =
+        remember(windowSizeMeters, sceneStore) {
+            AquariumScene(windowSizeMeters, sceneStore.load())
+        }
     val coordinateConverter = remember { mutableStateOf<SpatialCoordinateSpaceConverter?>(null) }
     val draggableTargets = remember(scene) { TargetEntity.any(scene::isDraggable) }
     val tappableTargets = remember(scene) { TargetEntity.any(scene::isTappable) }
+    val waterTargets = remember(scene) { TargetEntity.any(scene::isWaterSurface) }
 
     var uiState by remember { mutableStateOf(AquariumUiState()) }
 
@@ -97,6 +119,90 @@ fun AquariumVolume(modifier: Modifier = Modifier, uniformScale: Float = 1f) {
             y = with(density) { -converter.dpToLength(y.toDp(), LengthUnit.Meters) },
             z = with(density) { converter.dpToLength(z.toDp(), LengthUnit.Meters) },
         )
+
+    fun SpatialPointerInfo.positionInSpatialView(): Vector3? {
+        val spatialConverter = coordinateConverter.value ?: return null
+        return spatialConverter.convertPosition(
+            Vector3(x, y, z),
+            ViewCoordinateSpace.Local,
+            spatialConverter.localSpatialCoordinateSpace,
+        )
+    }
+
+    fun Modifier.waterRippleGestures(): Modifier =
+        pointerInput(scene, waterTargets) {
+            val pointers = linkedMapOf<PointerId, WaterPointerState>()
+            try {
+                detectSpatialPointerEvent(
+                    context = context,
+                    targetedToEntity = waterTargets,
+                ) { events ->
+                    var consumedWaterEvent = false
+                    events.forEach { pointer ->
+                        val pointerId = pointer.pointerId
+                        when {
+                            pointer.isDownEvent() -> {
+                                val hit = pointer.targetedEntity ?: return@forEach
+                                if (
+                                    !scene.isWaterSurface(hit) ||
+                                        pointerId in pointers ||
+                                        pointers.size >= MAX_WATER_POINTERS
+                                ) {
+                                    return@forEach
+                                }
+                                val viewPosition = pointer.positionInSpatialView() ?: return@forEach
+                                val localPosition =
+                                    scene.waterLocalPosition(viewPosition) ?: return@forEach
+                                pointers[pointerId] = WaterPointerState(localPosition)
+                                scene.addWaterRipple(
+                                    localPosition,
+                                    WATER_TOUCH_RIPPLE_STRENGTH,
+                                )
+                                consumedWaterEvent = true
+                            }
+
+                            pointer.isUpEvent() || !pointer.pressed -> {
+                                if (pointers.remove(pointerId) != null) {
+                                    consumedWaterEvent = true
+                                }
+                            }
+
+                            else -> {
+                                val state = pointers[pointerId] ?: return@forEach
+                                val viewPosition = pointer.positionInSpatialView() ?: return@forEach
+                                val localPosition =
+                                    scene.waterLocalPosition(viewPosition) ?: return@forEach
+                                val distance =
+                                    state.lastEmissionPosition.horizontalDistanceTo(localPosition)
+                                if (distance >= scene.waterRippleStrokeSpacing) {
+                                    val segmentCount =
+                                        ceil(distance / scene.waterRippleStrokeSpacing)
+                                            .toInt()
+                                            .coerceIn(1, MAX_RIPPLES_PER_POINTER_EVENT)
+                                    val start = state.lastEmissionPosition
+                                    repeat(segmentCount) { index ->
+                                        val progress = (index + 1f) / segmentCount
+                                        scene.addWaterRipple(
+                                            Vector3(
+                                                x = start.x + (localPosition.x - start.x) * progress,
+                                                y = start.y + (localPosition.y - start.y) * progress,
+                                                z = start.z + (localPosition.z - start.z) * progress,
+                                            ),
+                                            WATER_STROKE_RIPPLE_STRENGTH,
+                                        )
+                                    }
+                                    state.lastEmissionPosition = localPosition
+                                }
+                                consumedWaterEvent = true
+                            }
+                        }
+                    }
+                    consumedWaterEvent || pointers.isNotEmpty()
+                }
+            } finally {
+                pointers.clear()
+            }
+        }
 
     fun Modifier.multiObjectDrag(): Modifier =
         pointerInput(scene, draggableTargets, density, converter) {
@@ -161,6 +267,7 @@ fun AquariumVolume(modifier: Modifier = Modifier, uniformScale: Float = 1f) {
         registerSystem<BubbleSystem>()
         registerSystem<SinkSystem>()
         registerSystem<PopAnimationSystem>()
+        registerSystem<RemoveOutsideWindowSystem>()
         registerSystem<WaterRippleSystem>()
         registerSystem<FishStatsFollowSystem>()
         onDispose {
@@ -168,19 +275,24 @@ fun AquariumVolume(modifier: Modifier = Modifier, uniformScale: Float = 1f) {
             coordinateConverter.value = null
             unregisterSystem<FishStatsFollowSystem>()
             unregisterSystem<WaterRippleSystem>()
+            unregisterSystem<RemoveOutsideWindowSystem>()
             unregisterSystem<PopAnimationSystem>()
             unregisterSystem<SinkSystem>()
             unregisterSystem<BubbleSystem>()
             unregisterSystem<TailWagSystem>()
             unregisterSystem<BoidSystem>()
+            scene.snapshot()?.let(sceneStore::save)
             scene.dispose()
         }
     }
 
     LaunchedEffect(scene) {
         while (true) {
-            delay(1_000)
-            scene.tick(1f)
+            repeat(PERSISTENCE_CHECKPOINT_SECONDS) {
+                delay(1_000)
+                scene.tick(1f)
+            }
+            scene.snapshot()?.let(sceneStore::save)
         }
     }
 
@@ -190,17 +302,10 @@ fun AquariumVolume(modifier: Modifier = Modifier, uniformScale: Float = 1f) {
                 Modifier.fillMaxSize()
                     .pointerInput(scene, tappableTargets) {
                         detectSpatialTapGesture(context, tappableTargets) { tap ->
-                            val viewPosition =
-                                coordinateConverter.value?.let { converter ->
-                                    converter.convertPosition(
-                                        Vector3(tap.position.x, tap.position.y, tap.position.z),
-                                        ViewCoordinateSpace.Local,
-                                        converter.localSpatialCoordinateSpace,
-                                    )
-                                }
-                            scene.onTapped(tap.targetEntity, viewPosition)
+                            scene.onTapped(tap.targetEntity)
                         }
                     }
+                    .waterRippleGestures()
                     .multiObjectDrag(),
             initial = { content, attachments ->
                 coordinateConverter.value = content

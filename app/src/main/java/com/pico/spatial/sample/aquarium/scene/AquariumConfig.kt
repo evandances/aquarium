@@ -12,15 +12,18 @@ const val AQUARIUM_CONTAINER_WIDTH_DP = 1600
 /** Extra vertical room for the 3D trash target beneath the catalog. */
 const val AQUARIUM_CONTAINER_HEIGHT_DP = 1400
 
-/** Resize range keeps the default proportions while allowing the volume to shrink to half size. */
-const val AQUARIUM_CONTAINER_MIN_WIDTH_DP = 800
-const val AQUARIUM_CONTAINER_MIN_HEIGHT_DP = 700
-const val AQUARIUM_CONTAINER_MIN_DEPTH_DP = 600
-const val AQUARIUM_CONTAINER_MAX_WIDTH_DP = 2400
-const val AQUARIUM_CONTAINER_MAX_HEIGHT_DP = 2100
-const val AQUARIUM_CONTAINER_MAX_DEPTH_DP = 1800
-const val AQUARIUM_CONTAINER_MIN_SCALE = 0.50f
-const val AQUARIUM_CONTAINER_MAX_SCALE = 1.50f
+/** Default volumetric depth of the window container. */
+const val AQUARIUM_CONTAINER_DEPTH_DP = 1200
+
+/** Resize range preserves the default proportions from 15% through 200% size. */
+const val AQUARIUM_CONTAINER_MIN_WIDTH_DP = 240
+const val AQUARIUM_CONTAINER_MIN_HEIGHT_DP = 210
+const val AQUARIUM_CONTAINER_MIN_DEPTH_DP = 180
+const val AQUARIUM_CONTAINER_MAX_WIDTH_DP = 3200
+const val AQUARIUM_CONTAINER_MAX_HEIGHT_DP = 2800
+const val AQUARIUM_CONTAINER_MAX_DEPTH_DP = 2400
+const val AQUARIUM_CONTAINER_MIN_SCALE = 0.15f
+const val AQUARIUM_CONTAINER_MAX_SCALE = 2.00f
 
 /**
  * One fish. Everything about a fish is data, so adding a species is a one-line change in

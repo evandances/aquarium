@@ -6,6 +6,7 @@ import com.pico.spatial.core.ecs.SceneUpdateContext
 import com.pico.spatial.core.ecs.System
 import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.math.Vector3
+import kotlin.math.floor
 import kotlin.math.sin
 
 /**
@@ -22,9 +23,21 @@ class BubbleComponent(
     val wobble: Float,
 ) : Component() {
     var elapsed: Float = 0f
+    private var completedRiseCycles: Int = floor(phase.toDouble()).toInt()
+
+    /** Returns true once when this bubble wraps from the surface back to the bottom. */
+    internal fun consumeSurfaceArrival(): Boolean {
+        val currentCycle = floor((phase + elapsed * speed).toDouble()).toInt()
+        if (currentCycle <= completedRiseCycles) return false
+        completedRiseCycles = currentCycle
+        return true
+    }
 
     override fun clone(): BubbleComponent =
-        BubbleComponent(x, z, bottomY, topY, speed, phase, wobble).also { it.elapsed = elapsed }
+        BubbleComponent(x, z, bottomY, topY, speed, phase, wobble).also {
+            it.elapsed = elapsed
+            it.completedRiseCycles = completedRiseCycles
+        }
 }
 
 class BubbleSystem : System() {
