@@ -7,6 +7,9 @@ import com.pico.spatial.core.ecs.HoverEffectComponent
 import com.pico.spatial.core.ecs.InteractableComponent
 import com.pico.spatial.core.ecs.LookAtComponent
 import com.pico.spatial.core.ecs.ModelComponent
+import com.pico.spatial.core.ecs.PhysicsVelocityComponent
+import com.pico.spatial.core.ecs.PhysicsWorldComponent
+import com.pico.spatial.core.ecs.RigidBodyComponent
 import com.pico.spatial.core.ecs.SortAsUIElementComponent
 import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.BlendingMode
@@ -15,6 +18,12 @@ import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.PhysicallyBasedMaterial
 import com.pico.spatial.core.ecs.resource.PhysicsMaterialResource
 import com.pico.spatial.core.ecs.resource.ShapeResource
+import com.pico.spatial.core.ecs.simulation.CollisionDetectionMode
+import com.pico.spatial.core.ecs.simulation.CollisionFilter
+import com.pico.spatial.core.ecs.simulation.CollisionInfoDetailLevel
+import com.pico.spatial.core.ecs.simulation.CollisionResponseMode
+import com.pico.spatial.core.ecs.simulation.MassProperties
+import com.pico.spatial.core.ecs.simulation.RigidBodyMode
 import com.pico.spatial.core.math.Color4
 import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Vector3
@@ -28,13 +37,15 @@ import com.pico.spatial.sample.aquarium.ecs.FishLifeComponent
 import com.pico.spatial.sample.aquarium.ecs.FishStatsFollowComponent
 import com.pico.spatial.sample.aquarium.ecs.MovableComponent
 import com.pico.spatial.sample.aquarium.ecs.PoopComponent
+import com.pico.spatial.sample.aquarium.ecs.PopAnimationComponent
 import com.pico.spatial.sample.aquarium.ecs.SceneElementComponent
 import com.pico.spatial.sample.aquarium.ecs.SinkComponent
 import com.pico.spatial.sample.aquarium.ecs.TailWagComponent
+import com.pico.spatial.sample.aquarium.ecs.WaterRippleComponent
+import com.pico.spatial.sample.aquarium.ecs.createWaterRippleMesh
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlin.random.Random
 
 data class FishStatsUi(
@@ -64,10 +75,7 @@ class AquariumScene(private val windowSize: Float) {
     private val sandTop = -halfHeight + frameThickness + sandHeight
 
     private var root: Entity? = null
-    private var draggedEntity: Entity? = null
-    private var catalogDrag: CatalogDrag? = null
-    private var pendingCatalogPreview: Entity? = null
-    private var pendingCatalogDelta = Vector3.ZERO
+    private val dragSessions = linkedMapOf<Entity, DragSession>()
     private var selectedFish: Entity? = null
     private var statsAttachment: Entity? = null
     private var statsAnchor: Entity? = null
@@ -80,13 +88,10 @@ class AquariumScene(private val windowSize: Float) {
     private val poopEntities = linkedSetOf<Entity>()
     private val catalogItemEntities = mutableListOf<Entity>()
     private var catalogItemsRoot: Entity? = null
-    private var catalogStartIndex = 0
+    private var catalogScrollPosition = 0f
     private var catalogExpanded = true
-    private var catalogSwipeActive = false
-    private var catalogSwipeDistance = 0f
     private var trashLidPivot: Entity? = null
-    private var lastDragSampleNanos = 0L
-    private var releaseVelocity = Vector3.ZERO
+    private var uniformScale = 1f
 
     var onUiStateChanged: ((AquariumUiState) -> Unit)? = null
 
@@ -139,20 +144,30 @@ class AquariumScene(private val windowSize: Float) {
     }
     private val waterMaterial by lazy {
         pbr(
-            Color4(0.30f, 0.68f, 0.85f, 0.05f),
+            Color4(0.20f, 0.66f, 0.88f, 0.34f),
             roughness = 0.05f,
             blending = BlendingMode.TRANSPARENT,
+            opacity = 0.42f,
         )
     }
     private val eyeMaterial by lazy {
         pbr(Color4(0.02f, 0.02f, 0.03f, 1f), roughness = 0.15f)
     }
     private val physicsMaterial by lazy { PhysicsMaterialResource() }
+    private val rockPhysicsMaterial by lazy {
+        PhysicsMaterialResource(
+            staticFriction = 0.92f,
+            dynamicFriction = 0.72f,
+            restitution = ROCK_RESTITUTION,
+        )
+    }
 
     fun build(content: SpatialViewContent) {
         if (root != null) return
 
         val tank = newEntity("aquarium")
+        tank.components[PhysicsWorldComponent::class.java] =
+            PhysicsWorldComponent(gravity = Vector3(0f, -ROCK_GRAVITY, 0f))
         tank.components[TransformComponent::class.java]!!.setPosition(
             Vector3(0f, windowSize * AquariumConfig.TANK_CENTER_Y, 0f)
         )
@@ -175,6 +190,20 @@ class AquariumScene(private val windowSize: Float) {
         emitUiState()
     }
 
+    /** Uniformly scales the complete scene as the volumetric window is resized. */
+    fun setUniformScale(scale: Float) {
+        val nextScale =
+            scale.coerceIn(AQUARIUM_CONTAINER_MIN_SCALE, AQUARIUM_CONTAINER_MAX_SCALE)
+        if (abs(nextScale - uniformScale) < UNIFORM_SCALE_EPSILON) return
+        uniformScale = nextScale
+        root?.components?.get(TransformComponent::class.java)?.apply {
+            setScaleVector(Vector3(uniformScale))
+            setPosition(
+                Vector3(0f, windowSize * AquariumConfig.TANK_CENTER_Y * uniformScale, 0f)
+            )
+        }
+    }
+
     fun addFish(spec: FishSpec = AquariumConfig.randomFishSpec()): Boolean {
         val tank = root ?: return false
         spawnFish(tank, spec)
@@ -193,132 +222,86 @@ class AquariumScene(private val windowSize: Float) {
         findCatalogControl(hit) != null ||
             findAncestorWithPoop(hit) != null ||
             findAncestorWithBubble(hit) != null ||
-            findAncestorWithFishLife(hit) != null
+            findAncestorWithFishLife(hit) != null ||
+            findAncestorWithWaterRipple(hit) != null
 
-    fun beginDrag(hit: Entity?) {
-        findCatalogSwipeTarget(hit)?.let {
-            catalogSwipeActive = true
-            catalogSwipeDistance = 0f
-            resetDragVelocity()
-            return
+    fun beginDrag(hit: Entity?, initialDelta: Vector3 = Vector3.ZERO): Entity? {
+        if (dragSessions.size >= MAX_CONCURRENT_DRAGS) return null
+        val localInitialDelta = initialDelta * (1f / uniformScale)
+        findCatalogSwipeTarget(hit)?.let { target ->
+            if (target in dragSessions) return null
+            dragSessions[target] = CatalogSwipeDrag(target)
+            scrollCatalog(localInitialDelta.y)
+            return target
         }
         findCatalogPreviewRoot(hit)?.let { preview ->
-            pendingCatalogPreview = preview
-            pendingCatalogDelta = Vector3.ZERO
-            resetDragVelocity()
-            return
+            if (preview in dragSessions) return null
+            val session = CatalogItemDrag(preview)
+            dragSessions[preview] = session
+            dragCatalogItem(session, localInitialDelta)
+            return preview
         }
-        val entity = findMovableRoot(hit) ?: return
-        cancelCatalogDrag()
-        draggedEntity?.takeIf { it !== entity }?.let(::restoreAfterDrag)
-        draggedEntity = entity
+        val entity = findMovableRoot(hit) ?: return null
+        if (entity in dragSessions) return null
         entity.components[MovableComponent::class.java]?.isDragging = true
         entity.components[BoidComponent::class.java]?.beginDrag()
-        resetDragVelocity()
+        entity.components[RigidBodyComponent::class.java]?.let { rigidBody ->
+            rigidBody.rigidBodyMode = RigidBodyMode.KINEMATIC
+            rigidBody.isAffectedByGravity = false
+            entity.components[PhysicsVelocityComponent::class.java] =
+                PhysicsVelocityComponent(Vector3.ZERO, Vector3.ZERO)
+        }
+        dragSessions[entity] = MovableDrag(entity)
         emitUiState()
+        return entity
     }
 
     /** During a drag, objects can leave the tank far enough to reach the visible trash target. */
     fun dragBy(hit: Entity?, delta: Vector3) {
-        pendingCatalogPreview?.let { preview ->
-            pendingCatalogDelta += delta
-            if (pendingCatalogDelta.length() < windowSize * CATALOG_DRAG_INTENT_THRESHOLD) return
-
-            val accumulated = pendingCatalogDelta
-            pendingCatalogPreview = null
-            pendingCatalogDelta = Vector3.ZERO
-            if (abs(accumulated.y) > abs(accumulated.x) * CATALOG_SWIPE_DIRECTION_BIAS) {
-                catalogSwipeActive = true
-                swipeCatalog(accumulated.y)
-            } else {
-                beginCatalogDrag(preview)
-                catalogDrag?.let { drag ->
-                    moveFreely(drag.ghost, accumulated)
-                    updateTrashLidForPosition(
-                        drag.ghost.components[TransformComponent::class.java]?.position
-                    )
-                }
+        val key = findDragKey(hit) ?: return
+        val localDelta = delta * (1f / uniformScale)
+        when (val session = dragSessions[key]) {
+            is CatalogSwipeDrag -> scrollCatalog(localDelta.y)
+            is CatalogItemDrag -> dragCatalogItem(session, localDelta)
+            is MovableDrag -> {
+                moveFreely(session.entity, localDelta)
+                recordDragVelocity(session, localDelta)
+                updateTrashLidForActiveDrags()
             }
-            return
+            null -> Unit
         }
-        if (catalogSwipeActive) {
-            swipeCatalog(delta.y)
-            return
-        }
-        catalogDrag?.let { drag ->
-            moveFreely(drag.ghost, delta)
-            updateTrashLidForPosition(drag.ghost.components[TransformComponent::class.java]?.position)
-            return
-        }
-        val entity = draggedEntity ?: findMovableRoot(hit) ?: return
-        moveFreely(entity, delta)
-        recordDragVelocity(delta)
-        updateTrashLidForPosition(entity.components[TransformComponent::class.java]?.position)
     }
 
     fun endDrag(hit: Entity?) {
-        if (pendingCatalogPreview != null) {
-            pendingCatalogPreview = null
-            pendingCatalogDelta = Vector3.ZERO
-            resetDragVelocity()
-            return
+        val key = findDragKey(hit) ?: return
+        when (val session = dragSessions.remove(key)) {
+            is CatalogItemDrag -> finishCatalogDrag(session)
+            is MovableDrag -> {
+                if (isInsideTrash(session.entity)) {
+                    deleteSceneElement(session.entity)
+                } else {
+                    restoreAfterDrag(session.entity, session.releaseVelocity)
+                }
+            }
+            is CatalogSwipeDrag, null -> Unit
         }
-        if (catalogSwipeActive) {
-            catalogSwipeActive = false
-            catalogSwipeDistance = 0f
-            setTrashLidOpen(0f)
-            return
-        }
-        if (catalogDrag != null) {
-            finishCatalogDrag()
-            setTrashLidOpen(0f)
-            emitUiState()
-            return
-        }
-        val entity = draggedEntity ?: findMovableRoot(hit) ?: return
-        val shouldDelete = isInsideTrash(entity)
-        if (shouldDelete) {
-            deleteSceneElement(entity)
-        } else {
-            restoreAfterDrag(entity, releaseVelocity)
-        }
-        if (draggedEntity === entity) draggedEntity = null
-        resetDragVelocity()
-        setTrashLidOpen(0f)
+        updateTrashLidForActiveDrags()
         emitUiState()
     }
 
     fun cancelDrag(hit: Entity?) {
-        if (pendingCatalogPreview != null) {
-            pendingCatalogPreview = null
-            pendingCatalogDelta = Vector3.ZERO
-            resetDragVelocity()
-            return
+        val key = findDragKey(hit) ?: return
+        when (val session = dragSessions.remove(key)) {
+            is CatalogItemDrag -> session.ghost?.let(::removeCatalogGhost)
+            is MovableDrag -> restoreAfterDrag(session.entity)
+            is CatalogSwipeDrag, null -> Unit
         }
-        if (catalogSwipeActive) {
-            catalogSwipeActive = false
-            catalogSwipeDistance = 0f
-            resetDragVelocity()
-            setTrashLidOpen(0f)
-            return
-        }
-        if (catalogDrag != null) {
-            cancelCatalogDrag()
-            resetDragVelocity()
-            setTrashLidOpen(0f)
-            emitUiState()
-            return
-        }
-        val entity = draggedEntity ?: findMovableRoot(hit) ?: return
-        restoreAfterDrag(entity)
-        if (draggedEntity === entity) draggedEntity = null
-        resetDragVelocity()
-        setTrashLidOpen(0f)
+        updateTrashLidForActiveDrags()
         emitUiState()
     }
 
-    /** Taps select fish or collect poop; tapping the selected fish again closes its stats. */
-    fun onTapped(hit: Entity?) {
+    /** Taps ripple water, select fish, pop bubbles, or collect poop. */
+    fun onTapped(hit: Entity?, viewPosition: Vector3? = null) {
         findCatalogControl(hit)?.let { control ->
             handleCatalogControl(control)
             return
@@ -331,6 +314,17 @@ class AquariumScene(private val windowSize: Float) {
         val bubble = findAncestorWithBubble(hit)
         if (bubble != null) {
             popBubble(bubble)
+            return
+        }
+        val water = findAncestorWithWaterRipple(hit)
+        if (water != null) {
+            viewPosition?.let { position ->
+                val localPosition = water.convertPositionFrom(position, null)
+                water.components[WaterRippleComponent::class.java]?.addRipple(
+                    localPosition.x,
+                    localPosition.z,
+                )
+            }
             return
         }
 
@@ -444,15 +438,12 @@ class AquariumScene(private val windowSize: Float) {
         statsAnchor?.components?.get(FishStatsFollowComponent::class.java)?.target = null
         statsAnchor = null
         root = null
-        draggedEntity = null
-        catalogDrag = null
-        pendingCatalogPreview = null
+        dragSessions.clear()
         selectedFish = null
         fishEntities.clear()
         poopEntities.clear()
         catalogItemEntities.clear()
         catalogItemsRoot = null
-        catalogSwipeActive = false
         trashLidPivot = null
         tank.removeFromParent()
         tank.destroy(true)
@@ -476,14 +467,26 @@ class AquariumScene(private val windowSize: Float) {
             Vector3(0f, -halfHeight + t + sandHeight / 2f, 0f),
             Vector3(tankWidth - t * 2f, sandHeight, tankDepth - t * 2f),
         )
-        addMesh(
+        val waterWidth = tankWidth - t * 2f
+        val waterDepth = tankDepth - t * 2f
+        val waterMesh = createWaterRippleMesh(waterWidth, waterDepth)
+        val water = addMesh(
             tank,
-            "water",
-            boxMesh,
+            "water-surface",
+            waterMesh,
             waterMaterial,
-            Vector3.ZERO,
-            Vector3(tankWidth - t * 2f, tankHeight - t * 2f, tankDepth - t * 2f),
+            Vector3(0f, halfHeight - t, 0f),
+            Vector3.ONE,
         )
+        water.components[WaterRippleComponent::class.java] =
+            WaterRippleComponent(
+                mesh = waterMesh,
+                width = waterWidth,
+                depth = waterDepth,
+            )
+        water.components[InteractableComponent::class.java] = InteractableComponent()
+        water.components[CollisionComponent::class.java] =
+            interactionCollision(ShapeResource.createBox(Vector3(waterWidth, t, waterDepth)))
 
         for (x in listOf(-halfWidth, halfWidth)) {
             for (z in listOf(-halfDepth, halfDepth)) {
@@ -500,6 +503,47 @@ class AquariumScene(private val windowSize: Float) {
                 addMesh(tank, "frame-z", boxMesh, frameMaterial, Vector3(x, y, 0f), Vector3(t, t, tankDepth))
             }
         }
+        buildPhysicsBounds(tank)
+    }
+
+    private fun buildPhysicsBounds(tank: Entity) {
+        val wallThickness = frameThickness * 1.5f
+        val interiorWidth = tankWidth - frameThickness * 2f
+        val interiorDepth = tankDepth - frameThickness * 2f
+        val interiorHeight = halfHeight - sandTop
+        addStaticCollider(
+            tank,
+            "physics-floor",
+            Vector3(0f, sandTop - wallThickness / 2f, 0f),
+            Vector3(interiorWidth, wallThickness, interiorDepth),
+        )
+        addStaticCollider(
+            tank,
+            "physics-ceiling",
+            Vector3(0f, halfHeight + wallThickness / 2f, 0f),
+            Vector3(interiorWidth, wallThickness, interiorDepth),
+        )
+        for (direction in listOf(-1f, 1f)) {
+            addStaticCollider(
+                tank,
+                "physics-side-x-$direction",
+                Vector3(direction * (halfWidth - frameThickness / 2f), (sandTop + halfHeight) / 2f, 0f),
+                Vector3(wallThickness, interiorHeight, interiorDepth),
+            )
+            addStaticCollider(
+                tank,
+                "physics-side-z-$direction",
+                Vector3(0f, (sandTop + halfHeight) / 2f, direction * (halfDepth - frameThickness / 2f)),
+                Vector3(interiorWidth, interiorHeight, wallThickness),
+            )
+        }
+    }
+
+    private fun addStaticCollider(parent: Entity, name: String, position: Vector3, size: Vector3) {
+        val collider = newEntity(name)
+        collider.components[TransformComponent::class.java]!!.setPosition(position)
+        collider.components[CollisionComponent::class.java] = physicsCollision(ShapeResource.createBox(size))
+        parent.addChild(collider)
     }
 
     private fun buildDecor(tank: Entity) {
@@ -561,30 +605,11 @@ class AquariumScene(private val windowSize: Float) {
         catalogBack.components[InteractableComponent::class.java] = InteractableComponent()
         catalogBack.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         catalogBack.components[CollisionComponent::class.java] =
-            CollisionComponent(
-                collisionShape =
-                    listOf(
-                        ShapeResource.createBox(
-                            Vector3(windowSize * 0.18f, windowSize * 0.68f, windowSize * 0.025f)
-                        )
-                    ),
-                physicsMaterial = physicsMaterial,
+            interactionCollision(
+                ShapeResource.createBox(
+                    Vector3(windowSize * 0.18f, windowSize * 0.68f, windowSize * 0.025f)
+                )
             )
-        listOf(-0.26f, -0.13f, 0f, 0.13f, 0.26f).forEachIndexed { index, y ->
-            addMesh(
-                shelf,
-                "catalog-shelf-$index",
-                boxMesh,
-                catalogAccentMaterial,
-                Vector3(
-                    CATALOG_CENTER_X * windowSize,
-                    y * windowSize,
-                    (CATALOG_FRONT_Z - 0.012f) * windowSize,
-                ),
-                Vector3(windowSize * 0.16f, windowSize * 0.006f, windowSize * 0.035f),
-            )
-        }
-
         createCatalogControl(
             tank,
             CatalogControlAction.TOGGLE,
@@ -595,10 +620,10 @@ class AquariumScene(private val windowSize: Float) {
             ),
             EulerAngles(0f, 0f, 90f),
         )
-        rebuildCatalogItems()
+        buildCatalogItems()
     }
 
-    private fun rebuildCatalogItems() {
+    private fun buildCatalogItems() {
         val shelf = catalogItemsRoot ?: return
         catalogItemEntities.forEach { entity ->
             entity.removeFromParent()
@@ -606,26 +631,44 @@ class AquariumScene(private val windowSize: Float) {
         }
         catalogItemEntities.clear()
 
-        AquariumCatalog.items
-            .drop(catalogStartIndex)
-            .take(CATALOG_VISIBLE_ITEMS)
-            .forEachIndexed { index, item ->
-                val y = (0.195f - index * 0.13f) * windowSize
-                catalogItemEntities +=
-                    createCatalogModel(
-                        parent = shelf,
-                        item = item,
-                        name = "catalog-${item.id}",
-                        position =
-                            Vector3(
-                                CATALOG_CENTER_X * windowSize,
-                                y,
-                                CATALOG_FRONT_Z * windowSize,
-                            ),
-                        opacity = 1f,
-                        interactive = item.initiallyUnlocked,
-                    )
-            }
+        AquariumCatalog.items.forEach { item ->
+            val preview =
+                createCatalogModel(
+                    parent = shelf,
+                    item = item,
+                    name = "catalog-${item.id}",
+                    position = Vector3.ZERO,
+                    opacity = 1f,
+                    interactive = item.initiallyUnlocked,
+                )
+            addMesh(
+                preview,
+                "catalog-stage-${item.id}",
+                boxMesh,
+                catalogAccentMaterial,
+                Vector3(
+                    0f,
+                    -CATALOG_ITEM_SPACING * 0.5f * windowSize,
+                    -0.012f * windowSize,
+                ),
+                Vector3(windowSize * 0.16f, windowSize * 0.006f, windowSize * 0.035f),
+            )
+            catalogItemEntities += preview
+        }
+        updateCatalogItemPositions()
+    }
+
+    private fun updateCatalogItemPositions() {
+        catalogItemEntities.forEachIndexed { index, entity ->
+            val y =
+                (CATALOG_FIRST_ITEM_Y -
+                        (index - catalogScrollPosition) * CATALOG_ITEM_SPACING) *
+                    windowSize
+            entity.components[TransformComponent::class.java]?.setPosition(
+                Vector3(CATALOG_CENTER_X * windowSize, y, CATALOG_FRONT_Z * windowSize)
+            )
+            entity.enabled = abs(y) <= CATALOG_PARTIAL_VISIBILITY_Y * windowSize
+        }
     }
 
     private fun buildTrash(tank: Entity) {
@@ -688,14 +731,10 @@ class AquariumScene(private val windowSize: Float) {
         trash.components[InteractableComponent::class.java] = InteractableComponent()
         trash.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         trash.components[CollisionComponent::class.java] =
-            CollisionComponent(
-                collisionShape =
-                    listOf(
-                        ShapeResource.createBox(
-                            Vector3(windowSize * 0.13f, windowSize * 0.12f, windowSize * 0.10f)
-                        )
-                    ),
-                physicsMaterial = physicsMaterial,
+            interactionCollision(
+                ShapeResource.createBox(
+                    Vector3(windowSize * 0.13f, windowSize * 0.12f, windowSize * 0.10f)
+                )
             )
         tank.addChild(trash)
     }
@@ -720,10 +759,7 @@ class AquariumScene(private val windowSize: Float) {
         control.components[InteractableComponent::class.java] = InteractableComponent()
         control.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         control.components[CollisionComponent::class.java] =
-            CollisionComponent(
-                collisionShape = listOf(ShapeResource.createSphere(windowSize * 0.038f)),
-                physicsMaterial = physicsMaterial,
-            )
+            interactionCollision(ShapeResource.createSphere(windowSize * 0.038f))
         return control
     }
 
@@ -831,10 +867,7 @@ class AquariumScene(private val windowSize: Float) {
             model.components[InteractableComponent::class.java] = InteractableComponent()
             model.components[HoverEffectComponent::class.java] = HoverEffectComponent()
             model.components[CollisionComponent::class.java] =
-                CollisionComponent(
-                    collisionShape = listOf(collisionShape),
-                    physicsMaterial = physicsMaterial,
-                )
+                interactionCollision(collisionShape)
         }
         parent.addChild(model)
         if (translucent) applyRenderBiasToHierarchy(model, DRAG_PREVIEW_DISTANCE_BIAS)
@@ -854,33 +887,41 @@ class AquariumScene(private val windowSize: Float) {
         }
     }
 
-    private fun swipeCatalog(deltaY: Float) {
+    private fun scrollCatalog(deltaY: Float) {
         if (!catalogExpanded) return
-        catalogSwipeDistance += deltaY
-        val threshold = windowSize * CATALOG_SWIPE_THRESHOLD
-        while (abs(catalogSwipeDistance) >= threshold) {
-            val maximum = (AquariumCatalog.items.size - CATALOG_VISIBLE_ITEMS).coerceAtLeast(0)
-            val direction = if (catalogSwipeDistance > 0f) 1 else -1
-            val next = (catalogStartIndex + direction).coerceIn(0, maximum)
-            if (next == catalogStartIndex) {
-                catalogSwipeDistance = 0f
-                break
-            }
-            catalogStartIndex = next
-            catalogSwipeDistance -= threshold * direction
-            rebuildCatalogItems()
-        }
+        val maximum = (AquariumCatalog.items.size - CATALOG_VISIBLE_ITEMS).coerceAtLeast(0).toFloat()
+        catalogScrollPosition =
+            (catalogScrollPosition + deltaY / (windowSize * CATALOG_ITEM_SPACING))
+                .coerceIn(0f, maximum)
+        updateCatalogItemPositions()
     }
 
-    private fun beginCatalogDrag(preview: Entity) {
+    private fun dragCatalogItem(session: CatalogItemDrag, delta: Vector3) {
+        if (session.isScrolling) {
+            scrollCatalog(delta.y)
+            return
+        }
+        session.accumulated += delta
+        val ghost = session.ghost
+        if (ghost != null) {
+            moveFreely(ghost, delta)
+            return
+        }
+        if (session.accumulated.length() < windowSize * CATALOG_DRAG_INTENT_THRESHOLD) return
+
+        val accumulated = session.accumulated
+        if (abs(accumulated.y) > abs(accumulated.x) * CATALOG_SWIPE_DIRECTION_BIAS) {
+            session.isScrolling = true
+            scrollCatalog(accumulated.y)
+            session.accumulated = Vector3.ZERO
+            return
+        }
         val tank = root ?: return
-        val catalogId = preview.components[CatalogPreviewComponent::class.java]?.catalogId ?: return
+        val catalogId =
+            session.preview.components[CatalogPreviewComponent::class.java]?.catalogId ?: return
         val item = AquariumCatalog.find(catalogId)?.takeIf { it.initiallyUnlocked } ?: return
-        draggedEntity?.let(::restoreAfterDrag)
-        draggedEntity = null
-        cancelCatalogDrag()
-        val position = preview.components[TransformComponent::class.java]?.position ?: return
-        val ghost =
+        val position = session.preview.components[TransformComponent::class.java]?.position ?: return
+        session.ghost =
             createCatalogModel(
                 parent = tank,
                 item = item,
@@ -889,25 +930,19 @@ class AquariumScene(private val windowSize: Float) {
                 opacity = CATALOG_DRAG_OPACITY,
                 interactive = false,
             )
-        catalogDrag = CatalogDrag(item, ghost)
+        session.item = item
+        session.ghost?.let { moveFreely(it, accumulated) }
+        session.accumulated = Vector3.ZERO
     }
 
-    private fun finishCatalogDrag() {
-        val drag = catalogDrag ?: return
-        val position = drag.ghost.components[TransformComponent::class.java]?.position
-        removeCatalogGhost(drag.ghost)
-        catalogDrag = null
-        setTrashLidOpen(0f)
-        if (position != null && isInsideAquarium(position)) {
-            spawnCatalogItem(drag.item, position)
+    private fun finishCatalogDrag(session: CatalogItemDrag) {
+        val ghost = session.ghost ?: return
+        val position = ghost.components[TransformComponent::class.java]?.position
+        removeCatalogGhost(ghost)
+        val item = session.item
+        if (item != null && position != null && isInsideAquarium(position)) {
+            spawnCatalogItem(item, position)
         }
-    }
-
-    private fun cancelCatalogDrag() {
-        val drag = catalogDrag ?: return
-        removeCatalogGhost(drag.ghost)
-        catalogDrag = null
-        setTrashLidOpen(0f)
     }
 
     private fun applyRenderBiasToHierarchy(entity: Entity, bias: Float) {
@@ -974,29 +1009,44 @@ class AquariumScene(private val windowSize: Float) {
         val radius = windowSize * 0.045f * scale
         val halfExtents = Vector3(radius * 1.3f, radius * 0.8f, radius)
         val bounds = movableBounds(halfExtents)
-        val rock =
-            addMesh(
-                tank,
-                "rock-${nextInstanceId}",
-                sphereMesh,
-                rockMaterial,
-                clamp(
-                    Vector3(
-                        requestedPosition.x,
-                        requestedPosition.y + halfExtents.y,
-                        requestedPosition.z,
-                    ),
-                    bounds,
+        val rock = newEntity("rock-${nextInstanceId}")
+        rock.components[TransformComponent::class.java]!!.setPosition(
+            clamp(
+                Vector3(
+                    requestedPosition.x,
+                    requestedPosition.y + halfExtents.y,
+                    requestedPosition.z,
                 ),
-                halfExtents,
+                bounds,
             )
-        makeMovable(rock, ShapeResource.createSphere(radius * 1.3f), bounds, catalogId)
-        rock.components[SinkComponent::class.java] =
-            SinkComponent(
-                bottomY = bounds.min.y,
-                weight = ROCK_WEIGHT * scale,
-                speedPerWeight = windowSize * SINK_SPEED_PER_WEIGHT,
-            )
+        )
+        addMesh(
+            rock,
+            "rock-visual",
+            sphereMesh,
+            rockMaterial,
+            Vector3.ZERO,
+            halfExtents,
+        )
+        makeMovable(
+            rock,
+            ShapeResource.createSphere(radius * ROCK_COLLIDER_RADIUS_RATIO),
+            bounds,
+            catalogId,
+            physical = true,
+        )
+        val mass = ROCK_WEIGHT * scale
+        val inertia = (mass * radius * radius * 0.4f).coerceAtLeast(0.0001f)
+        rock.components[RigidBodyComponent::class.java] =
+            RigidBodyComponent().apply {
+                massProperties = MassProperties(mass = mass, inertia = Vector3(inertia))
+                rigidBodyMode = RigidBodyMode.DYNAMIC
+                isAffectedByGravity = true
+                linearDamping = ROCK_LINEAR_DAMPING
+                angularDamping = ROCK_ANGULAR_DAMPING
+                collisionDetectionMode = CollisionDetectionMode.CONTINUOUS_DYNAMIC
+            }
+        tank.addChild(rock)
         return rock
     }
 
@@ -1107,10 +1157,7 @@ class AquariumScene(private val windowSize: Float) {
         fish.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         fish.components[MovableComponent::class.java] = MovableComponent(bounds.min, bounds.max)
         fish.components[CollisionComponent::class.java] =
-            CollisionComponent(
-                collisionShape = listOf(ShapeResource.createSphere(length * 1.12f)),
-                physicsMaterial = physicsMaterial,
-            )
+            interactionCollision(ShapeResource.createSphere(length * 1.12f))
 
         addFishGeometry(
             fish = fish,
@@ -1217,10 +1264,7 @@ class AquariumScene(private val windowSize: Float) {
         poop.components[InteractableComponent::class.java] = InteractableComponent()
         poop.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         poop.components[CollisionComponent::class.java] =
-            CollisionComponent(
-                collisionShape = listOf(ShapeResource.createSphere(radius * 1.2f)),
-                physicsMaterial = physicsMaterial,
-            )
+            interactionCollision(ShapeResource.createSphere(radius * 1.2f))
         poop.components[SinkComponent::class.java] =
             SinkComponent(
                 bottomY = sandTop + radius * 0.75f,
@@ -1235,6 +1279,7 @@ class AquariumScene(private val windowSize: Float) {
         collisionShape: ShapeResource,
         bounds: Bounds,
         catalogId: String,
+        physical: Boolean = false,
     ) {
         entity.components[SceneElementComponent::class.java] =
             SceneElementComponent(nextInstanceId++, catalogId)
@@ -1242,10 +1287,7 @@ class AquariumScene(private val windowSize: Float) {
         entity.components[HoverEffectComponent::class.java] = HoverEffectComponent()
         entity.components[MovableComponent::class.java] = MovableComponent(bounds.min, bounds.max)
         entity.components[CollisionComponent::class.java] =
-            CollisionComponent(
-                collisionShape = listOf(collisionShape),
-                physicsMaterial = physicsMaterial,
-            )
+            if (physical) physicsCollision(collisionShape) else interactionCollision(collisionShape)
     }
 
     private fun restoreAfterDrag(entity: Entity, momentum: Vector3 = Vector3.ZERO) {
@@ -1261,21 +1303,25 @@ class AquariumScene(private val windowSize: Float) {
             )
             movable.isDragging = false
         }
-        entity.components[SinkComponent::class.java]?.velocity = limitReleaseVelocity(momentum)
+        val limitedMomentum = limitReleaseVelocity(momentum)
+        val rigidBody = entity.components[RigidBodyComponent::class.java]
+        if (rigidBody != null) {
+            rigidBody.rigidBodyMode = RigidBodyMode.DYNAMIC
+            rigidBody.isAffectedByGravity = true
+            entity.components[PhysicsVelocityComponent::class.java] =
+                PhysicsVelocityComponent(limitedMomentum * uniformScale, Vector3.ZERO)
+        } else {
+            entity.components[SinkComponent::class.java]?.velocity = limitedMomentum
+        }
         entity.components[BoidComponent::class.java]?.endDrag()
     }
 
-    private fun resetDragVelocity() {
-        lastDragSampleNanos = System.nanoTime()
-        releaseVelocity = Vector3.ZERO
-    }
-
-    private fun recordDragVelocity(delta: Vector3) {
+    private fun recordDragVelocity(session: MovableDrag, delta: Vector3) {
         val now = System.nanoTime()
-        val seconds = ((now - lastDragSampleNanos) / 1_000_000_000f).coerceIn(1f / 240f, 0.08f)
-        lastDragSampleNanos = now
+        val seconds = ((now - session.lastSampleNanos) / 1_000_000_000f).coerceIn(1f / 240f, 0.08f)
+        session.lastSampleNanos = now
         val sample = limitReleaseVelocity(delta * (1f / seconds))
-        releaseVelocity = releaseVelocity * 0.58f + sample * 0.42f
+        session.releaseVelocity = session.releaseVelocity * 0.58f + sample * 0.42f
     }
 
     private fun limitReleaseVelocity(velocity: Vector3): Vector3 {
@@ -1284,17 +1330,24 @@ class AquariumScene(private val windowSize: Float) {
         return if (speed > maximum && speed > 0f) velocity * (maximum / speed) else velocity
     }
 
-    private fun updateTrashLidForPosition(position: Vector3?) {
-        if (position == null) {
-            setTrashLidOpen(0f)
-            return
-        }
-        val xDistance =
-            (position.x - CATALOG_CENTER_X * windowSize) / (windowSize * TRASH_LID_REACH_X)
-        val yDistance =
-            (position.y - TRASH_CENTER_Y * windowSize) / (windowSize * TRASH_LID_REACH_Y)
-        val normalizedDistance = sqrt(xDistance * xDistance + yDistance * yDistance)
-        setTrashLidOpen((1f - normalizedDistance).coerceIn(0f, 1f))
+    private fun updateTrashLidForActiveDrags() {
+        val openAmount =
+            dragSessions.values
+                .filterIsInstance<MovableDrag>()
+                .mapNotNull { session ->
+                    session.entity.components[TransformComponent::class.java]?.position
+                }
+                .filter(::isInsideTrash)
+                .maxOfOrNull { position ->
+                    val xRatio =
+                        abs(position.x - CATALOG_CENTER_X * windowSize) /
+                            (windowSize * TRASH_DELETE_HALF_WIDTH)
+                    val yRatio =
+                        abs(position.y - TRASH_CENTER_Y * windowSize) /
+                            (windowSize * TRASH_DELETE_HALF_HEIGHT)
+                    (1f - maxOf(xRatio, yRatio)).coerceIn(TRASH_LID_MIN_OPEN, 1f)
+                } ?: 0f
+        setTrashLidOpen(openAmount)
     }
 
     private fun setTrashLidOpen(amount: Float) {
@@ -1305,9 +1358,14 @@ class AquariumScene(private val windowSize: Float) {
 
     private fun isInsideTrash(entity: Entity): Boolean {
         val position = entity.components[TransformComponent::class.java]?.position ?: return false
-        return abs(position.x - CATALOG_CENTER_X * windowSize) <= windowSize * 0.10f &&
-            abs(position.y - TRASH_CENTER_Y * windowSize) <= windowSize * 0.085f
+        return isInsideTrash(position)
     }
+
+    private fun isInsideTrash(position: Vector3): Boolean =
+        abs(position.x - CATALOG_CENTER_X * windowSize) <=
+            windowSize * TRASH_DELETE_HALF_WIDTH &&
+            abs(position.y - TRASH_CENTER_Y * windowSize) <=
+                windowSize * TRASH_DELETE_HALF_HEIGHT
 
     private fun deleteSceneElement(entity: Entity) {
         statsAttachment?.takeIf { it.getParent() === entity }?.removeFromParent()
@@ -1329,16 +1387,22 @@ class AquariumScene(private val windowSize: Float) {
 
     private fun collectPoop(poop: Entity) {
         val collectible = poop.components[PoopComponent::class.java] ?: return
+        if (!startPopAnimation(poop)) return
         coins += collectible.coinValue
         poopEntities.remove(poop)
-        poop.removeFromParent()
-        poop.destroy(true)
         emitUiState()
     }
 
     private fun popBubble(bubble: Entity) {
-        bubble.removeFromParent()
-        bubble.destroy(true)
+        startPopAnimation(bubble)
+    }
+
+    private fun startPopAnimation(entity: Entity): Boolean {
+        if (entity.components[PopAnimationComponent::class.java] != null) return false
+        val transform = entity.components[TransformComponent::class.java] ?: return false
+        entity.components[PopAnimationComponent::class.java] =
+            PopAnimationComponent(transform.scaleVector)
+        return true
     }
 
     private fun emitUiState() {
@@ -1378,6 +1442,11 @@ class AquariumScene(private val windowSize: Float) {
         }
         return null
     }
+
+    private fun findDragKey(hit: Entity?): Entity? =
+        findCatalogSwipeTarget(hit)?.takeIf(dragSessions::containsKey)
+            ?: findCatalogPreviewRoot(hit)?.takeIf(dragSessions::containsKey)
+            ?: findMovableRoot(hit)?.takeIf(dragSessions::containsKey)
 
     private fun findCatalogPreviewRoot(hit: Entity?): Entity? {
         var current = hit
@@ -1433,6 +1502,15 @@ class AquariumScene(private val windowSize: Float) {
         return null
     }
 
+    private fun findAncestorWithWaterRipple(hit: Entity?): Entity? {
+        var current = hit
+        while (current != null) {
+            if (current.components[WaterRippleComponent::class.java] != null) return current
+            current = current.getParent()
+        }
+        return null
+    }
+
     private fun movableBounds(halfExtents: Vector3): Bounds =
         Bounds(
             min = Vector3(
@@ -1483,10 +1561,7 @@ class AquariumScene(private val windowSize: Float) {
             bubble.components[InteractableComponent::class.java] = InteractableComponent()
             bubble.components[HoverEffectComponent::class.java] = HoverEffectComponent()
             bubble.components[CollisionComponent::class.java] =
-                CollisionComponent(
-                    collisionShape = listOf(ShapeResource.createSphere(radius * 1.45f)),
-                    physicsMaterial = physicsMaterial,
-                )
+                interactionCollision(ShapeResource.createSphere(radius * 1.45f))
         }
     }
 
@@ -1516,6 +1591,24 @@ class AquariumScene(private val windowSize: Float) {
         return entity
     }
 
+    private fun interactionCollision(shape: ShapeResource): CollisionComponent =
+        CollisionComponent(
+            collisionShape = listOf(shape),
+            physicsMaterial = physicsMaterial,
+            collisionResponseMode = CollisionResponseMode.TRIGGER_LITE,
+            collisionFilter = CollisionFilter.COLLISION_FILTER_DEFAULT,
+            collisionInfoDetailLevel = CollisionInfoDetailLevel.BRIEF,
+        )
+
+    private fun physicsCollision(shape: ShapeResource): CollisionComponent =
+        CollisionComponent(
+            collisionShape = listOf(shape),
+            physicsMaterial = rockPhysicsMaterial,
+            collisionResponseMode = CollisionResponseMode.COLLIDER_FULL,
+            collisionFilter = CollisionFilter.COLLISION_FILTER_DEFAULT,
+            collisionInfoDetailLevel = CollisionInfoDetailLevel.BRIEF,
+        )
+
     private fun pbr(
         color: Color4,
         roughness: Float,
@@ -1531,7 +1624,23 @@ class AquariumScene(private val windowSize: Float) {
     private fun speciesName(spec: FishSpec): String =
         spec.id.replace('-', ' ').replaceFirstChar(Char::uppercase)
 
-    private data class CatalogDrag(val item: CatalogItem, val ghost: Entity)
+    private sealed class DragSession(open val key: Entity)
+
+    private data class MovableDrag(
+        val entity: Entity,
+        var lastSampleNanos: Long = System.nanoTime(),
+        var releaseVelocity: Vector3 = Vector3.ZERO,
+    ) : DragSession(entity)
+
+    private data class CatalogItemDrag(
+        val preview: Entity,
+        var accumulated: Vector3 = Vector3.ZERO,
+        var isScrolling: Boolean = false,
+        var item: CatalogItem? = null,
+        var ghost: Entity? = null,
+    ) : DragSession(preview)
+
+    private data class CatalogSwipeDrag(val target: Entity) : DragSession(target)
 
     private data class Bounds(val min: Vector3, val max: Vector3)
 
@@ -1555,16 +1664,26 @@ class AquariumScene(private val windowSize: Float) {
         const val CATALOG_CENTER_X = -0.55f
         const val CATALOG_FRONT_Z = 0.39f
         const val CATALOG_DRAG_OPACITY = 0.60f
-        const val CATALOG_SWIPE_THRESHOLD = 0.055f
+        const val CATALOG_FIRST_ITEM_Y = 0.235f
+        const val CATALOG_ITEM_SPACING = 0.13f
+        const val CATALOG_PARTIAL_VISIBILITY_Y = 0.355f
         const val CATALOG_DRAG_INTENT_THRESHOLD = 0.012f
         const val CATALOG_SWIPE_DIRECTION_BIAS = 1.15f
         const val DRAG_PREVIEW_DISTANCE_BIAS = 0.80f
         const val TRASH_CENTER_Y = -0.43f
-        const val TRASH_LID_REACH_X = 0.20f
-        const val TRASH_LID_REACH_Y = 0.18f
+        const val TRASH_DELETE_HALF_WIDTH = 0.10f
+        const val TRASH_DELETE_HALF_HEIGHT = 0.085f
+        const val TRASH_LID_MIN_OPEN = 0.35f
         const val TRASH_LID_OPEN_DEGREES = 78f
         const val SINK_SPEED_PER_WEIGHT = 0.07f
         const val MAX_RELEASE_SPEED = 1.25f
+        const val MAX_CONCURRENT_DRAGS = 2
+        const val ROCK_GRAVITY = 1.65f
+        const val ROCK_COLLIDER_RADIUS_RATIO = 1.0f
+        const val ROCK_RESTITUTION = 0.68f
+        const val ROCK_LINEAR_DAMPING = 2.4f
+        const val ROCK_ANGULAR_DAMPING = 2.0f
+        const val UNIFORM_SCALE_EPSILON = 0.0001f
         const val ROCK_WEIGHT = 2.4f
         const val PLANT_WEIGHT = 0.65f
         const val POOP_WEIGHT = 1.0f

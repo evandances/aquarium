@@ -1,5 +1,6 @@
 package com.pico.spatial.sample.aquarium.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,9 +21,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -31,12 +34,17 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pico.spatial.core.coordinate.SpatialCoordinateSpaceConverter
+import com.pico.spatial.core.ecs.Entity
+import com.pico.spatial.core.ecs.ViewCoordinateSpace
 import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.sample.aquarium.ecs.BoidSystem
 import com.pico.spatial.sample.aquarium.ecs.BubbleSystem
 import com.pico.spatial.sample.aquarium.ecs.FishStatsFollowSystem
+import com.pico.spatial.sample.aquarium.ecs.PopAnimationSystem
 import com.pico.spatial.sample.aquarium.ecs.SinkSystem
 import com.pico.spatial.sample.aquarium.ecs.TailWagSystem
+import com.pico.spatial.sample.aquarium.ecs.WaterRippleSystem
 import com.pico.spatial.sample.aquarium.scene.AQUARIUM_WINDOW_DP
 import com.pico.spatial.sample.aquarium.scene.AquariumScene
 import com.pico.spatial.sample.aquarium.scene.AquariumUiState
@@ -46,18 +54,30 @@ import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.content.SpatialView
 import com.pico.spatial.ui.foundation.dsl.registerSystem
 import com.pico.spatial.ui.foundation.dsl.unregisterSystem
+import com.pico.spatial.ui.foundation.gesture.SpatialPointerInfo
 import com.pico.spatial.ui.foundation.gesture.TargetEntity
-import com.pico.spatial.ui.foundation.gesture.detectSpatialDragGesture
+import com.pico.spatial.ui.foundation.gesture.detectSpatialPointerEvent
 import com.pico.spatial.ui.foundation.gesture.detectSpatialTapGesture
 import com.pico.spatial.ui.platform.LengthUnit
 import com.pico.spatial.ui.platform.LocalPhysicalLengthConverter
 import kotlinx.coroutines.delay
 
 private const val STATS_PANEL_ID = "aquarium-fish-stats"
+private const val DRAG_START_DISTANCE_METERS = 0.004f
+
+private data class PointerDragState(
+    val hit: Entity,
+    var lastPosition: Vector3,
+    var accumulatedDelta: Vector3 = Vector3.ZERO,
+    var sessionKey: Entity? = null,
+)
+
+private fun Vector3.lengthSquared(): Float = x * x + y * y + z * z
 
 /** The 3D aquarium, its 3D inventory shelf, trash target, and fish status attachment. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun AquariumVolume(modifier: Modifier = Modifier) {
+fun AquariumVolume(modifier: Modifier = Modifier, uniformScale: Float = 1f) {
     val context = LocalContext.current
     val converter = LocalPhysicalLengthConverter.current
     val density = LocalDensity.current
@@ -65,10 +85,74 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
         converter.dpToLength(AQUARIUM_WINDOW_DP.dp, LengthUnit.Meters)
     }
     val scene = remember(windowSizeMeters) { AquariumScene(windowSizeMeters) }
+    val coordinateConverter = remember { mutableStateOf<SpatialCoordinateSpaceConverter?>(null) }
     val draggableTargets = remember(scene) { TargetEntity.any(scene::isDraggable) }
     val tappableTargets = remember(scene) { TargetEntity.any(scene::isTappable) }
 
     var uiState by remember { mutableStateOf(AquariumUiState()) }
+
+    fun SpatialPointerInfo.positionInMeters(): Vector3 =
+        Vector3(
+            x = with(density) { converter.dpToLength(x.toDp(), LengthUnit.Meters) },
+            y = with(density) { -converter.dpToLength(y.toDp(), LengthUnit.Meters) },
+            z = with(density) { converter.dpToLength(z.toDp(), LengthUnit.Meters) },
+        )
+
+    fun Modifier.multiObjectDrag(): Modifier =
+        pointerInput(scene, draggableTargets, density, converter) {
+            val pointers = linkedMapOf<PointerId, PointerDragState>()
+            try {
+                detectSpatialPointerEvent(
+                    context = context,
+                    targetedToEntity = draggableTargets,
+                ) { events ->
+                    var consumedDragEvent = false
+                    events.forEach { pointer ->
+                        val pointerId = pointer.pointerId
+                        val position = pointer.positionInMeters()
+                        when {
+                            pointer.isDownEvent() -> {
+                                val hit = pointer.targetedEntity
+                                if (hit != null && pointers.size < 2) {
+                                    pointers[pointerId] = PointerDragState(hit, position)
+                                }
+                            }
+
+                            pointer.isUpEvent() || !pointer.pressed -> {
+                                pointers.remove(pointerId)?.sessionKey?.let { sessionKey ->
+                                    consumedDragEvent = true
+                                    scene.endDrag(sessionKey)
+                                }
+                            }
+
+                            else -> {
+                                val state = pointers[pointerId] ?: return@forEach
+                                val delta = position - state.lastPosition
+                                state.lastPosition = position
+                                if (state.sessionKey == null) {
+                                    state.accumulatedDelta += delta
+                                    if (
+                                        state.accumulatedDelta.lengthSquared() >=
+                                            DRAG_START_DISTANCE_METERS * DRAG_START_DISTANCE_METERS
+                                    ) {
+                                        scene.beginDrag(state.hit, state.accumulatedDelta)?.let { sessionKey ->
+                                            state.sessionKey = sessionKey
+                                            consumedDragEvent = true
+                                        }
+                                    }
+                                } else {
+                                    scene.dragBy(state.sessionKey, delta)
+                                    consumedDragEvent = true
+                                }
+                            }
+                        }
+                    }
+                    consumedDragEvent || pointers.values.any { it.sessionKey != null }
+                }
+            } finally {
+                pointers.values.mapNotNull { it.sessionKey }.distinct().forEach(scene::cancelDrag)
+            }
+        }
 
     DisposableEffect(scene) {
         scene.onUiStateChanged = { uiState = it }
@@ -76,10 +160,15 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
         registerSystem<TailWagSystem>()
         registerSystem<BubbleSystem>()
         registerSystem<SinkSystem>()
+        registerSystem<PopAnimationSystem>()
+        registerSystem<WaterRippleSystem>()
         registerSystem<FishStatsFollowSystem>()
         onDispose {
             scene.onUiStateChanged = null
+            coordinateConverter.value = null
             unregisterSystem<FishStatsFollowSystem>()
+            unregisterSystem<WaterRippleSystem>()
+            unregisterSystem<PopAnimationSystem>()
             unregisterSystem<SinkSystem>()
             unregisterSystem<BubbleSystem>()
             unregisterSystem<TailWagSystem>()
@@ -101,34 +190,27 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
                 Modifier.fillMaxSize()
                     .pointerInput(scene, tappableTargets) {
                         detectSpatialTapGesture(context, tappableTargets) { tap ->
-                            scene.onTapped(tap.targetEntity)
+                            val viewPosition =
+                                coordinateConverter.value?.let { converter ->
+                                    converter.convertPosition(
+                                        Vector3(tap.position.x, tap.position.y, tap.position.z),
+                                        ViewCoordinateSpace.Local,
+                                        converter.localSpatialCoordinateSpace,
+                                    )
+                                }
+                            scene.onTapped(tap.targetEntity, viewPosition)
                         }
                     }
-                    .pointerInput(scene, draggableTargets, density, converter) {
-                        detectSpatialDragGesture(
-                            context = context,
-                            targetedToEntity = draggableTargets,
-                            onDragStart = { _, drag -> scene.beginDrag(drag.targetEntity) },
-                            onDragEnd = { drag -> scene.endDrag(drag.targetEntity) },
-                            onDragCancel = { drag -> scene.cancelDrag(drag.targetEntity) },
-                        ) { drag ->
-                            val x = with(density) {
-                                converter.dpToLength(drag.dragAmount.x.toDp(), LengthUnit.Meters)
-                            }
-                            val y = with(density) {
-                                converter.dpToLength(drag.dragAmount.y.toDp(), LengthUnit.Meters)
-                            }
-                            val z = with(density) {
-                                converter.dpToLength(drag.dragAmount.z.toDp(), LengthUnit.Meters)
-                            }
-                            scene.dragBy(drag.targetEntity, Vector3(x, -y, z))
-                        }
-                    },
+                    .multiObjectDrag(),
             initial = { content, attachments ->
+                coordinateConverter.value = content
                 scene.build(content)
+                scene.setUniformScale(uniformScale)
                 scene.syncStatsAttachment(attachments.entity(STATS_PANEL_ID))
             },
-            update = { _, attachments ->
+            update = { content, attachments ->
+                coordinateConverter.value = content
+                scene.setUniformScale(uniformScale)
                 scene.syncStatsAttachment(attachments.entity(STATS_PANEL_ID))
             },
             attachments = {
@@ -148,7 +230,8 @@ fun AquariumVolume(modifier: Modifier = Modifier) {
 
         AquariumHud(
             uiState = uiState,
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 24.dp),
+            modifier =
+                Modifier.align(Alignment.TopCenter).padding(top = 24.dp).scale(uniformScale),
         )
     }
 }

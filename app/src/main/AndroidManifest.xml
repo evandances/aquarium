@@ -39,6 +39,10 @@
             <meta-data
                 android:name="pico.spatial.windowcontainer.resizetype"
                 android:value="2" />
+            <!-- Keep width, height, and depth proportional while the user resizes the volume. -->
+            <meta-data
+                android:name="pico.spatial.windowcontainer.resizerestriction"
+                android:value="1" />
             <!-- 2 = Fixed: keeps real-world scale, farther looks smaller. -->
             <meta-data
                 android:name="pico.spatial.windowcontainer.worldscaletype"
